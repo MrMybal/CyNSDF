@@ -1,0 +1,78 @@
+name: CyNSDF Headless CPU CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+jobs:
+  cpu-headless-linux:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler:
+          - { cc: gcc, cxx: g++ }
+          - { cc: clang, cxx: clang++ }
+    steps:
+      - name: Checkout CyNSDF
+        uses: actions/checkout@v4
+        with:
+          path: CyNSDF
+
+      - name: Checkout CyNNL (sibling dependency)
+        if: ${{ vars.CYNNL_REPO != '' }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.CYNNL_REPO }}
+          path: CyNNL
+
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build cmake
+
+      - name: Configure (CPU-only headless)
+        if: hashFiles('CyNNL/CMakeLists.txt') != ''
+        env:
+          CC: ${{ matrix.compiler.cc }}
+          CXX: ${{ matrix.compiler.cxx }}
+        run: |
+          cmake -S CyNSDF -B build-cpu -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCYNNL_DIR=$PWD/CyNNL \
+            -DCYNSDF_ENABLE_VULKAN=OFF \
+            -DCYNSDF_BUILD_TESTS=ON \
+            -DCYNSDF_BUILD_TOOLS=ON \
+            -DCYNSDF_WARNINGS_AS_ERRORS=ON
+
+      - name: Build & Test
+        if: hashFiles('CyNNL/CMakeLists.txt') != ''
+        run: |
+          cmake --build build-cpu --parallel
+          ctest --test-dir build-cpu --output-on-failure
+
+  cpu-headless-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout CyNSDF
+        uses: actions/checkout@v4
+        with:
+          path: CyNSDF
+
+      - name: Checkout CyNNL (sibling dependency)
+        if: ${{ vars.CYNNL_REPO != '' }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.CYNNL_REPO }}
+          path: CyNNL
+
+      - name: Configure & Build (MSVC CPU-only headless)
+        if: hashFiles('CyNNL/CMakeLists.txt') != ''
+        run: |
+          cmake -S CyNSDF -B build-cpu -G "Visual Studio 17 2022" -A x64 `
+            -DCYNNL_DIR="$PWD/CyNNL" `
+            -DCYNSDF_ENABLE_VULKAN=OFF `
+            -DCYNSDF_BUILD_TESTS=ON `
+            -DCYNSDF_BUILD_TOOLS=ON `
+            -DCYNSDF_WARNINGS_AS_ERRORS=ON
+          cmake --build build-cpu --config Release --parallel
+          ctest --test-dir build-cpu -C Release --output-on-failure

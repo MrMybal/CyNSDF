@@ -1,0 +1,24 @@
+# CyNSDF CMake package configuration.
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(CyNNL 0.4 CONFIG)
+
+set(CYNSDF_VULKAN_ENABLED @_cynsdf_cfg_vulkan@)
+
+include("${CMAKE_CURRENT_LIST_DIR}/CyNSDFTargets.cmake")
+
+set_and_check(CYNSDF_PUBLIC_SLANG_DIR "@PACKAGE_CYNSDF_INSTALL_SLANGDIR@")
+file(GLOB CYNSDF_PUBLIC_SLANG_DEPS "${CYNSDF_PUBLIC_SLANG_DIR}/*.slang")
+list(SORT CYNSDF_PUBLIC_SLANG_DEPS)
+set_property(GLOBAL PROPERTY CYNSDF_PUBLIC_SLANG_DIR "${CYNSDF_PUBLIC_SLANG_DIR}")
+set_property(GLOBAL PROPERTY CYNSDF_PUBLIC_SLANG_DEPS "${CYNSDF_PUBLIC_SLANG_DEPS}")
+
+set(CyNSDF_core_FOUND TRUE)
+set(CyNSDF_bake_FOUND TRUE)
+if(TARGET cynsdf::vk)
+    set(CyNSDF_vk_FOUND TRUE)
+else()
+    set(CyNSDF_vk_FOUND FALSE)
+endif()
+check_required_components(CyNSDF)

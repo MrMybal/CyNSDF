@@ -1,0 +1,20 @@
+// Copyright (c) 2026 CyNSDF Contributors
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <cstdint>
+
+#define CYNSDF_VERSION_MAJOR @CyNSDF_VERSION_MAJOR@
+#define CYNSDF_VERSION_MINOR @CyNSDF_VERSION_MINOR@
+#define CYNSDF_VERSION_PATCH @CyNSDF_VERSION_PATCH@
+#define CYNSDF_VERSION_STRING "@CyNSDF_VERSION@"
+
+namespace cynsdf {
+
+inline constexpr uint32_t kVersionMajor = @CyNSDF_VERSION_MAJOR@u;
+inline constexpr uint32_t kVersionMinor = @CyNSDF_VERSION_MINOR@u;
+inline constexpr uint32_t kVersionPatch = @CyNSDF_VERSION_PATCH@u;
+inline constexpr const char* kVersionString = "@CyNSDF_VERSION@";
+
+} // namespace cynsdf

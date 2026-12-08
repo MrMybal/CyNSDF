@@ -1,0 +1,645 @@
+// Copyright (c) 2026 CyNSDF Contributors
+// SPDX-License-Identifier: MIT
+
+#include "cynsdf/core/mesh_sdf.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <limits>
+#include <map>
+#include <numeric>
+#include <sstream>
+
+namespace cynsdf {
+
+namespace {
+
+constexpr float kPi = 3.14159265358979323846f;
+
+enum class TriFeature : uint8_t {
+    VertexA = 0,
+    VertexB = 1,
+    VertexC = 2,
+    EdgeAB  = 3,
+    EdgeBC  = 4,
+    EdgeCA  = 5,
+    Face    = 6
+};
+
+// Exact closest point on triangle (a, b, c) (Christer Ericson, Real-Time Collision Detection).
+// Also returns the exact Voronoi feature for angle-weighted pseudonormal sign classification.
+Vec3 closestPointOnTriangle(Vec3 p, Vec3 a, Vec3 b, Vec3 c, TriFeature& outFeature) noexcept {
+    const Vec3 ab = b - a;
+    const Vec3 ac = c - a;
+    const Vec3 ap = p - a;
+    const float d1 = dot(ab, ap);
+    const float d2 = dot(ac, ap);
+    if (d1 <= 0.0f && d2 <= 0.0f) {
+        outFeature = TriFeature::VertexA;
+        return a;
+    }
+
+    const Vec3 bp = p - b;
+    const float d3 = dot(ab, bp);
+    const float d4 = dot(ac, bp);
+    if (d3 >= 0.0f && d4 <= d3) {
+        outFeature = TriFeature::VertexB;
+        return b;
+    }
+
+    const float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+        const float v = d1 / (d1 - d3);
+        outFeature = TriFeature::EdgeAB;
+        return a + ab * v;
+    }
+
+    const Vec3 cp = p - c;
+    const float d5 = dot(ab, cp);
+    const float d6 = dot(ac, cp);
+    if (d6 >= 0.0f && d5 <= d6) {
+        outFeature = TriFeature::VertexC;
+        return c;
+    }
+
+    const float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+        const float w = d2 / (d2 - d6);
+        outFeature = TriFeature::EdgeCA;
+        return a + ac * w;
+    }
+
+    const float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+        const float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        outFeature = TriFeature::EdgeBC;
+        return b + (c - b) * w;
+    }
+
+    const float denom = 1.0f / (va + vb + vc);
+    const float v = vb * denom;
+    const float w = vc * denom;
+    outFeature = TriFeature::Face;
+    return a + ab * v + ac * w;
+}
+
+float pointToAabbDistSq(Vec3 p, const Aabb& box) noexcept {
+    const Vec3 q = maxVec(box.min - p, maxVec(p - box.max, Vec3{0.0f}));
+    return dot(q, q);
+}
+
+// Solid angle of oriented triangle (a, b, c) seen from p (Van Oosterom & Strackee 1983).
+double triangleSolidAngle(Vec3 p, Vec3 a, Vec3 b, Vec3 c) noexcept {
+    const double ax = static_cast<double>(a.x) - p.x;
+    const double ay = static_cast<double>(a.y) - p.y;
+    const double az = static_cast<double>(a.z) - p.z;
+    const double bx = static_cast<double>(b.x) - p.x;
+    const double by = static_cast<double>(b.y) - p.y;
+    const double bz = static_cast<double>(b.z) - p.z;
+    const double cx = static_cast<double>(c.x) - p.x;
+    const double cy = static_cast<double>(c.y) - p.y;
+    const double cz = static_cast<double>(c.z) - p.z;
+
+    const double la = std::sqrt(ax * ax + ay * ay + az * az);
+    const double lb = std::sqrt(bx * bx + by * by + bz * bz);
+    const double lc = std::sqrt(cx * cx + cy * cy + cz * cz);
+    if (la < 1e-12 || lb < 1e-12 || lc < 1e-12) {
+        return 0.0;
+    }
+
+    // det([a, b, c]) = a . (b x c)
+    const double num = ax * (by * cz - bz * cy) +
+                       ay * (bz * cx - bx * cz) +
+                       az * (bx * cy - by * cx);
+    const double ab = ax * bx + ay * by + az * bz;
+    const double bc = bx * cx + by * cy + bz * cz;
+    const double ca = cx * ax + cy * ay + cz * az;
+    const double den = la * lb * lc + ab * lc + bc * la + ca * lb;
+    return 2.0 * std::atan2(num, den);
+}
+
+uint64_t undirectedEdgeKey(uint32_t u, uint32_t v) noexcept {
+    const uint32_t lo = std::min(u, v);
+    const uint32_t hi = std::max(u, v);
+    return (static_cast<uint64_t>(lo) << 32u) | static_cast<uint64_t>(hi);
+}
+
+} // namespace
+
+Aabb TriangleMesh::computeBounds() const noexcept {
+    if (vertices.empty()) {
+        return {};
+    }
+    Aabb b{vertices[0], vertices[0]};
+    for (const Vec3& v : vertices) {
+        b.min = minVec(b.min, v);
+        b.max = maxVec(b.max, v);
+    }
+    return b;
+}
+
+Result<TriangleMesh> loadObjFromString(std::string_view objText) {
+    TriangleMesh mesh;
+    size_t pos = 0;
+    const size_t len = objText.size();
+
+    while (pos < len) {
+        size_t lineEnd = objText.find('\n', pos);
+        if (lineEnd == std::string_view::npos) {
+            lineEnd = len;
+        }
+        std::string_view line = objText.substr(pos, lineEnd - pos);
+        pos = lineEnd + 1;
+
+        // Trim leading whitespace and trailing \r
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+            line.remove_prefix(1);
+        }
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+            line.remove_suffix(1);
+        }
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+
+        if (line.size() >= 2 && line[0] == 'v' && (line[1] == ' ' || line[1] == '\t')) {
+            std::istringstream iss(std::string(line.substr(2)));
+            Vec3 v{};
+            if (!(iss >> v.x >> v.y >> v.z)) {
+                return Status::error(StatusCode::InvalidFormat, "Malformed vertex line in .obj");
+            }
+            if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
+                return Status::error(StatusCode::InvalidFormat, "Non-finite vertex in .obj");
+            }
+            mesh.vertices.push_back(v);
+        } else if (line.size() >= 2 && line[0] == 'f' && (line[1] == ' ' || line[1] == '\t')) {
+            std::istringstream iss(std::string(line.substr(2)));
+            std::vector<uint32_t> faceVerts;
+            std::string tok;
+            while (iss >> tok) {
+                const size_t slash = tok.find('/');
+                const std::string idxStr = (slash == std::string::npos) ? tok : tok.substr(0, slash);
+                if (idxStr.empty()) {
+                    return Status::error(StatusCode::InvalidFormat, "Empty face vertex index in .obj");
+                }
+                char* endPtr = nullptr;
+                const long rawIdx = std::strtol(idxStr.c_str(), &endPtr, 10);
+                if (endPtr == idxStr.c_str() || *endPtr != '\0' || rawIdx == 0) {
+                    return Status::error(StatusCode::InvalidFormat, "Invalid face index in .obj: " + tok);
+                }
+                int64_t resolved = (rawIdx > 0) ? (rawIdx - 1)
+                                                : (static_cast<int64_t>(mesh.vertices.size()) + rawIdx);
+                if (resolved < 0 || static_cast<size_t>(resolved) >= mesh.vertices.size()) {
+                    return Status::error(StatusCode::OutOfRange, "Face vertex index out of range in .obj");
+                }
+                faceVerts.push_back(static_cast<uint32_t>(resolved));
+            }
+            if (faceVerts.size() < 3u) {
+                return Status::error(StatusCode::InvalidFormat, "Face with fewer than 3 vertices in .obj");
+            }
+            // Fan triangulation for convex/general polygons
+            for (size_t i = 1; i + 1 < faceVerts.size(); ++i) {
+                mesh.indices.push_back(faceVerts[0]);
+                mesh.indices.push_back(faceVerts[i]);
+                mesh.indices.push_back(faceVerts[i + 1]);
+            }
+        }
+    }
+
+    if (mesh.empty()) {
+        return Status::error(StatusCode::InvalidFormat, ".obj contains no triangles");
+    }
+    return mesh;
+}
+
+Result<TriangleMesh> loadObjFromFile(const std::filesystem::path& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        return Status::error(StatusCode::IoError, "Cannot open .obj file: " + path.string());
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return loadObjFromString(oss.str());
+}
+
+TriangleMesh makeUnitCubeMesh(float h) {
+    TriangleMesh m;
+    m.vertices = {
+        {-h, -h, -h}, { h, -h, -h}, { h,  h, -h}, {-h,  h, -h},
+        {-h, -h,  h}, { h, -h,  h}, { h,  h,  h}, {-h,  h,  h}
+    };
+    // Outward-facing CCW triangles
+    m.indices = {
+        // -Z
+        0, 2, 1, 0, 3, 2,
+        // +Z
+        4, 5, 6, 4, 6, 7,
+        // -Y
+        0, 1, 5, 0, 5, 4,
+        // +Y
+        3, 7, 6, 3, 6, 2,
+        // -X
+        0, 4, 7, 0, 7, 3,
+        // +X
+        1, 2, 6, 1, 6, 5
+    };
+    return m;
+}
+
+TriangleMesh makeIcosphereMesh(float radius, uint32_t subdivisions) {
+    const float t = (1.0f + std::sqrt(5.0f)) * 0.5f;
+    TriangleMesh m;
+    auto addNormVert = [&](Vec3 v) { m.vertices.push_back(normalize(v) * radius); };
+
+    addNormVert({-1,  t, 0}); addNormVert({ 1,  t, 0}); addNormVert({-1, -t, 0}); addNormVert({ 1, -t, 0});
+    addNormVert({ 0, -1, t}); addNormVert({ 0,  1, t}); addNormVert({ 0, -1,-t}); addNormVert({ 0,  1,-t});
+    addNormVert({ t,  0,-1}); addNormVert({ t,  0, 1}); addNormVert({-t,  0,-1}); addNormVert({-t,  0, 1});
+
+    m.indices = {
+        0, 11, 5,  0, 5, 1,   0, 1, 7,   0, 7, 10,  0, 10, 11,
+        1, 5, 9,   5, 11, 4,  11, 10, 2, 10, 7, 6,  7, 1, 8,
+        3, 9, 4,   3, 4, 2,   3, 2, 6,   3, 6, 8,   3, 8, 9,
+        4, 9, 5,   2, 4, 11,  6, 2, 10,  8, 6, 7,   9, 8, 1
+    };
+
+    for (uint32_t s = 0; s < subdivisions; ++s) {
+        std::map<uint64_t, uint32_t> midpointCache;
+        auto midpoint = [&](uint32_t a, uint32_t b) -> uint32_t {
+            const uint64_t key = undirectedEdgeKey(a, b);
+            auto it = midpointCache.find(key);
+            if (it != midpointCache.end()) {
+                return it->second;
+            }
+            const uint32_t idx = static_cast<uint32_t>(m.vertices.size());
+            m.vertices.push_back(normalize((m.vertices[a] + m.vertices[b]) * 0.5f) * radius);
+            midpointCache.emplace(key, idx);
+            return idx;
+        };
+
+        std::vector<uint32_t> next;
+        next.reserve(m.indices.size() * 4u);
+        for (size_t i = 0; i < m.indices.size(); i += 3u) {
+            const uint32_t a = m.indices[i];
+            const uint32_t b = m.indices[i + 1];
+            const uint32_t c = m.indices[i + 2];
+            const uint32_t ab = midpoint(a, b);
+            const uint32_t bc = midpoint(b, c);
+            const uint32_t ca = midpoint(c, a);
+            next.insert(next.end(), {a, ab, ca, b, bc, ab, c, ca, bc, ab, bc, ca});
+        }
+        m.indices = std::move(next);
+    }
+    return m;
+}
+
+TriangleMesh makeTorusMesh(float majorRadius, float minorRadius, uint32_t majorSegs, uint32_t minorSegs) {
+    TriangleMesh m;
+    majorSegs = std::max(majorSegs, 8u);
+    minorSegs = std::max(minorSegs, 6u);
+
+    m.vertices.reserve(static_cast<size_t>(majorSegs) * minorSegs);
+    for (uint32_t i = 0; i < majorSegs; ++i) {
+        const float u = 2.0f * kPi * static_cast<float>(i) / static_cast<float>(majorSegs);
+        const float cu = std::cos(u), su = std::sin(u);
+        for (uint32_t j = 0; j < minorSegs; ++j) {
+            const float v = 2.0f * kPi * static_cast<float>(j) / static_cast<float>(minorSegs);
+            const float cv = std::cos(v), sv = std::sin(v);
+            const float r = majorRadius + minorRadius * cv;
+            m.vertices.push_back({r * cu, minorRadius * sv, r * su});
+        }
+    }
+
+    m.indices.reserve(static_cast<size_t>(majorSegs) * minorSegs * 6u);
+    for (uint32_t i = 0; i < majorSegs; ++i) {
+        const uint32_t iNext = (i + 1u) % majorSegs;
+        for (uint32_t j = 0; j < minorSegs; ++j) {
+            const uint32_t jNext = (j + 1u) % minorSegs;
+            const uint32_t a = i * minorSegs + j;
+            const uint32_t b = iNext * minorSegs + j;
+            const uint32_t c = iNext * minorSegs + jNext;
+            const uint32_t d = i * minorSegs + jNext;
+            // Outward CCW (note u goes around +Y from +X to +Z, so (dP/dv x dP/du) points outward)
+            m.indices.insert(m.indices.end(), {a, d, c, a, c, b});
+        }
+    }
+    return m;
+}
+
+Result<MeshSdfEvaluator> MeshSdfEvaluator::create(TriangleMesh mesh, MeshSignMode signMode) {
+    if (mesh.empty()) {
+        return Status::error(StatusCode::InvalidArgument, "MeshSdfEvaluator: empty mesh");
+    }
+
+    MeshSdfEvaluator eval;
+    eval.mesh_ = std::move(mesh);
+    eval.bounds_ = eval.mesh_.computeBounds();
+    if (!eval.bounds_.valid()) {
+        return Status::error(StatusCode::InvalidArgument, "MeshSdfEvaluator: degenerate mesh bounds");
+    }
+
+    const uint32_t triCount = eval.mesh_.triangleCount();
+    eval.tris_.resize(triCount);
+    eval.triAreaCdf_.resize(triCount);
+    double totalArea = 0.0;
+
+    for (uint32_t t = 0; t < triCount; ++t) {
+        const uint32_t i0 = eval.mesh_.indices[3u * t + 0u];
+        const uint32_t i1 = eval.mesh_.indices[3u * t + 1u];
+        const uint32_t i2 = eval.mesh_.indices[3u * t + 2u];
+        const Vec3 a = eval.mesh_.vertices[i0];
+        const Vec3 b = eval.mesh_.vertices[i1];
+        const Vec3 c = eval.mesh_.vertices[i2];
+        const Vec3 cr = cross(b - a, c - a);
+        const float len = length(cr);
+        const Vec3 fn = (len > 1e-12f) ? (cr * (1.0f / len)) : Vec3{0.0f, 1.0f, 0.0f};
+        eval.tris_[t] = {a, b, c, fn, fn, fn, fn, i0, i1, i2};
+        totalArea += 0.5 * static_cast<double>(len);
+        eval.triAreaCdf_[t] = static_cast<float>(totalArea);
+    }
+    if (totalArea > 0.0) {
+        const float invTotal = static_cast<float>(1.0 / totalArea);
+        for (float& v : eval.triAreaCdf_) {
+            v *= invTotal;
+        }
+        eval.triAreaCdf_.back() = 1.0f;
+    }
+
+    eval.computePseudoNormals();
+    eval.buildBvh();
+
+    if (signMode == MeshSignMode::Auto) {
+        eval.activeSignMode_ = eval.watertightManifold_ ? MeshSignMode::AngleWeightedPseudo
+                                                        : MeshSignMode::WindingNumber;
+    } else {
+        eval.activeSignMode_ = signMode;
+    }
+    return eval;
+}
+
+void MeshSdfEvaluator::computePseudoNormals() {
+    const size_t vertCount = mesh_.vertices.size();
+    vertexPseudoNormals_.assign(vertCount, Vec3{0.0f});
+
+    struct EdgeAcc {
+        Vec3 normalSum{0.0f};
+        uint32_t count = 0;
+        int32_t orientationBalance = 0; // +1 for (u<v), -1 for (u>v); 0 for consistent manifold pair
+    };
+    std::map<uint64_t, EdgeAcc> edgeMap;
+
+    auto addEdge = [&](uint32_t u, uint32_t v, Vec3 faceN) {
+        auto& acc = edgeMap[undirectedEdgeKey(u, v)];
+        acc.normalSum = acc.normalSum + faceN;
+        acc.count += 1u;
+        acc.orientationBalance += (u < v) ? 1 : -1;
+    };
+
+    for (const auto& t : tris_) {
+        const Vec3 ab = normalize(t.b - t.a);
+        const Vec3 ac = normalize(t.c - t.a);
+        const Vec3 ba = -ab;
+        const Vec3 bc = normalize(t.c - t.b);
+        const Vec3 ca = -ac;
+        const Vec3 cb = -bc;
+
+        const float angA = std::acos(std::clamp(dot(ab, ac), -1.0f, 1.0f));
+        const float angB = std::acos(std::clamp(dot(ba, bc), -1.0f, 1.0f));
+        const float angC = std::acos(std::clamp(dot(ca, cb), -1.0f, 1.0f));
+
+        vertexPseudoNormals_[t.i0] = vertexPseudoNormals_[t.i0] + t.faceNormal * angA;
+        vertexPseudoNormals_[t.i1] = vertexPseudoNormals_[t.i1] + t.faceNormal * angB;
+        vertexPseudoNormals_[t.i2] = vertexPseudoNormals_[t.i2] + t.faceNormal * angC;
+
+        addEdge(t.i0, t.i1, t.faceNormal);
+        addEdge(t.i1, t.i2, t.faceNormal);
+        addEdge(t.i2, t.i0, t.faceNormal);
+    }
+
+    for (Vec3& n : vertexPseudoNormals_) {
+        n = normalize(n);
+    }
+
+    watertightManifold_ = !edgeMap.empty();
+    for (const auto& [k, acc] : edgeMap) {
+        if (acc.count != 2u || acc.orientationBalance != 0) {
+            watertightManifold_ = false;
+            break;
+        }
+    }
+
+    for (auto& t : tris_) {
+        t.edgeNormalAB = normalize(edgeMap[undirectedEdgeKey(t.i0, t.i1)].normalSum);
+        t.edgeNormalBC = normalize(edgeMap[undirectedEdgeKey(t.i1, t.i2)].normalSum);
+        t.edgeNormalCA = normalize(edgeMap[undirectedEdgeKey(t.i2, t.i0)].normalSum);
+    }
+}
+
+void MeshSdfEvaluator::buildBvh() {
+    const uint32_t triCount = static_cast<uint32_t>(tris_.size());
+    triOrder_.resize(triCount);
+    std::iota(triOrder_.begin(), triOrder_.end(), 0u);
+    nodes_.clear();
+    nodes_.reserve(triCount * 2u);
+    buildNode(0u, triCount);
+}
+
+uint32_t MeshSdfEvaluator::buildNode(uint32_t start, uint32_t count) {
+    const uint32_t nodeIdx = static_cast<uint32_t>(nodes_.size());
+    nodes_.push_back({});
+
+    Aabb box{tris_[triOrder_[start]].a, tris_[triOrder_[start]].a};
+    Aabb centroidBox{
+        (tris_[triOrder_[start]].a + tris_[triOrder_[start]].b + tris_[triOrder_[start]].c) * (1.0f / 3.0f),
+        (tris_[triOrder_[start]].a + tris_[triOrder_[start]].b + tris_[triOrder_[start]].c) * (1.0f / 3.0f)
+    };
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& t = tris_[triOrder_[start + i]];
+        box.min = minVec(box.min, minVec(t.a, minVec(t.b, t.c)));
+        box.max = maxVec(box.max, maxVec(t.a, maxVec(t.b, t.c)));
+        const Vec3 cen = (t.a + t.b + t.c) * (1.0f / 3.0f);
+        centroidBox.min = minVec(centroidBox.min, cen);
+        centroidBox.max = maxVec(centroidBox.max, cen);
+    }
+
+    nodes_[nodeIdx].bounds = box;
+    constexpr uint32_t kLeafSize = 4u;
+    if (count <= kLeafSize) {
+        nodes_[nodeIdx].leftOrFirst = start;
+        nodes_[nodeIdx].count = count;
+        return nodeIdx;
+    }
+
+    const Vec3 ext = centroidBox.extent();
+    uint32_t axis = 0u;
+    if (ext.y > ext.x && ext.y >= ext.z) axis = 1u;
+    else if (ext.z > ext.x && ext.z > ext.y) axis = 2u;
+
+    const uint32_t mid = start + count / 2u;
+    std::nth_element(triOrder_.begin() + start, triOrder_.begin() + mid, triOrder_.begin() + start + count,
+                     [&](uint32_t lhs, uint32_t rhs) {
+                         const auto& tl = tris_[lhs];
+                         const auto& tr = tris_[rhs];
+                         const float cl = (tl.a[axis] + tl.b[axis] + tl.c[axis]);
+                         const float cr = (tr.a[axis] + tr.b[axis] + tr.c[axis]);
+                         return cl < cr;
+                     });
+
+    const uint32_t leftIdx = buildNode(start, mid - start);
+    const uint32_t rightIdx = buildNode(mid, start + count - mid);
+    nodes_[nodeIdx].leftOrFirst = leftIdx;
+    nodes_[nodeIdx].rightChild = rightIdx;
+    nodes_[nodeIdx].count = 0u;
+    return nodeIdx;
+}
+
+float MeshSdfEvaluator::unsignedDistance(Vec3 p, Vec3* outClosestPoint, uint32_t* outTriIndex) const noexcept {
+    if (nodes_.empty()) {
+        return 0.0f;
+    }
+    float bestDistSq = std::numeric_limits<float>::max();
+    Vec3 bestClosest{};
+    uint32_t bestTri = 0u;
+
+    uint32_t stack[64];
+    uint32_t sp = 0u;
+    stack[sp++] = 0u;
+
+    while (sp > 0u) {
+        const BvhNode& node = nodes_[stack[--sp]];
+        if (pointToAabbDistSq(p, node.bounds) > bestDistSq) {
+            continue;
+        }
+        if (node.count > 0u) {
+            for (uint32_t i = 0; i < node.count; ++i) {
+                const uint32_t triIdx = triOrder_[node.leftOrFirst + i];
+                const TriData& t = tris_[triIdx];
+                TriFeature feat{};
+                const Vec3 cp = closestPointOnTriangle(p, t.a, t.b, t.c, feat);
+                const float d2 = lengthSq(p - cp);
+                if (d2 < bestDistSq) {
+                    bestDistSq = d2;
+                    bestClosest = cp;
+                    bestTri = triIdx;
+                }
+            }
+        } else {
+            const uint32_t left = node.leftOrFirst;
+            const uint32_t right = node.rightChild;
+            const float dl = pointToAabbDistSq(p, nodes_[left].bounds);
+            const float dr = pointToAabbDistSq(p, nodes_[right].bounds);
+            // Push farther child first so nearer child is popped first
+            if (dl < dr) {
+                if (dr < bestDistSq) stack[sp++] = right;
+                if (dl < bestDistSq) stack[sp++] = left;
+            } else {
+                if (dl < bestDistSq) stack[sp++] = left;
+                if (dr < bestDistSq) stack[sp++] = right;
+            }
+        }
+    }
+
+    if (outClosestPoint) *outClosestPoint = bestClosest;
+    if (outTriIndex) *outTriIndex = bestTri;
+    return std::sqrt(bestDistSq);
+}
+
+float MeshSdfEvaluator::windingNumber(Vec3 p) const noexcept {
+    double sumOmega = 0.0;
+    for (const auto& t : tris_) {
+        sumOmega += triangleSolidAngle(p, t.a, t.b, t.c);
+    }
+    return static_cast<float>(sumOmega / (4.0 * static_cast<double>(kPi)));
+}
+
+float MeshSdfEvaluator::signedDistance(Vec3 p) const noexcept {
+    if (nodes_.empty()) {
+        return 0.0f;
+    }
+
+    float bestDistSq = std::numeric_limits<float>::max();
+    Vec3 bestClosest{};
+    uint32_t bestTri = 0u;
+    TriFeature bestFeature = TriFeature::Face;
+
+    uint32_t stack[64];
+    uint32_t sp = 0u;
+    stack[sp++] = 0u;
+
+    while (sp > 0u) {
+        const BvhNode& node = nodes_[stack[--sp]];
+        if (pointToAabbDistSq(p, node.bounds) > bestDistSq) {
+            continue;
+        }
+        if (node.count > 0u) {
+            for (uint32_t i = 0; i < node.count; ++i) {
+                const uint32_t triIdx = triOrder_[node.leftOrFirst + i];
+                const TriData& t = tris_[triIdx];
+                TriFeature feat{};
+                const Vec3 cp = closestPointOnTriangle(p, t.a, t.b, t.c, feat);
+                const float d2 = lengthSq(p - cp);
+                if (d2 < bestDistSq) {
+                    bestDistSq = d2;
+                    bestClosest = cp;
+                    bestTri = triIdx;
+                    bestFeature = feat;
+                }
+            }
+        } else {
+            const uint32_t left = node.leftOrFirst;
+            const uint32_t right = node.rightChild;
+            const float dl = pointToAabbDistSq(p, nodes_[left].bounds);
+            const float dr = pointToAabbDistSq(p, nodes_[right].bounds);
+            if (dl < dr) {
+                if (dr < bestDistSq) stack[sp++] = right;
+                if (dl < bestDistSq) stack[sp++] = left;
+            } else {
+                if (dl < bestDistSq) stack[sp++] = left;
+                if (dr < bestDistSq) stack[sp++] = right;
+            }
+        }
+    }
+
+    const float dist = std::sqrt(bestDistSq);
+    if (activeSignMode_ == MeshSignMode::WindingNumber) {
+        return (windingNumber(p) > 0.5f) ? -dist : dist;
+    }
+
+    const TriData& t = tris_[bestTri];
+    Vec3 pseudoN = t.faceNormal;
+    switch (bestFeature) {
+    case TriFeature::VertexA: pseudoN = vertexPseudoNormals_[t.i0]; break;
+    case TriFeature::VertexB: pseudoN = vertexPseudoNormals_[t.i1]; break;
+    case TriFeature::VertexC: pseudoN = vertexPseudoNormals_[t.i2]; break;
+    case TriFeature::EdgeAB:  pseudoN = t.edgeNormalAB; break;
+    case TriFeature::EdgeBC:  pseudoN = t.edgeNormalBC; break;
+    case TriFeature::EdgeCA:  pseudoN = t.edgeNormalCA; break;
+    case TriFeature::Face:    pseudoN = t.faceNormal; break;
+    }
+    const float side = dot(p - bestClosest, pseudoN);
+    return (side < 0.0f) ? -dist : dist;
+}
+
+Vec3 MeshSdfEvaluator::sampleSurfacePoint(cynnl::Rng& rng, Vec3* outNormal) const noexcept {
+    if (tris_.empty()) {
+        if (outNormal) *outNormal = {0.0f, 1.0f, 0.0f};
+        return {};
+    }
+    const float u = rng.nextUniform01();
+    auto it = std::lower_bound(triAreaCdf_.begin(), triAreaCdf_.end(), u);
+    const size_t idx = (it == triAreaCdf_.end()) ? (tris_.size() - 1u)
+                                                : static_cast<size_t>(it - triAreaCdf_.begin());
+    const TriData& t = tris_[idx];
+    const float r1 = std::sqrt(rng.nextUniform01());
+    const float r2 = rng.nextUniform01();
+    const float wa = 1.0f - r1;
+    const float wb = r1 * (1.0f - r2);
+    const float wc = r1 * r2;
+    if (outNormal) {
+        *outNormal = t.faceNormal;
+    }
+    return t.a * wa + t.b * wb + t.c * wc;
+}
+
+} // namespace cynsdf

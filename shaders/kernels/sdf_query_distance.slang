@@ -1,0 +1,112 @@
+// Copyright (c) 2026 CyNSDF Contributors
+// SPDX-License-Identifier: MIT
+
+import cynsdf;
+
+struct QueryPushConstants {
+    uint count;
+    uint computeNormals;
+    uint allowCoarseEarlyOut;
+    uint pad0;
+};
+
+[[vk::push_constant]] ConstantBuffer<QueryPushConstants> pc;
+
+[[vk::binding(0, 0)]] StructuredBuffer<CynsdfDomainDesc>       gDomain;
+[[vk::binding(1, 0)]] StructuredBuffer<CynnlInlineEvalDesc>    gNnDesc;
+[[vk::binding(2, 0)]] ByteAddressBuffer                        gCoarseGrid;
+[[vk::binding(3, 0)]] StructuredBuffer<CynnlEncodingSliceDesc> gEncSlices;
+[[vk::binding(4, 0)]] StructuredBuffer<CynnlGridLevelDesc>     gGridLevels;
+[[vk::binding(5, 0)]] ByteAddressBuffer                        gEncParamsFp16;
+[[vk::binding(6, 0)]] StructuredBuffer<CynnlLayerDesc>         gMlpLayers;
+#if defined(CYNSDF_DP4A)
+[[vk::binding(7, 0)]] ByteAddressBuffer                        gInt8Weights;
+[[vk::binding(8, 0)]] StructuredBuffer<float>                  gInt8Scales;
+[[vk::binding(9, 0)]] StructuredBuffer<float>                  gMlpFp32;
+[[vk::binding(10, 0)]] StructuredBuffer<float4>                gPositions;
+[[vk::binding(11, 0)]] RWStructuredBuffer<float4>              gOutNormalDist;
+#else
+[[vk::binding(7, 0)]] ByteAddressBuffer                        gMlpFp16;
+[[vk::binding(8, 0)]] StructuredBuffer<CynnlCoopLayerMeta>     gCoopLayers;
+[[vk::binding(9, 0)]] ByteAddressBuffer                        gCoopWeights;
+[[vk::binding(10, 0)]] ByteAddressBuffer                       gCoopBiases;
+[[vk::binding(11, 0)]] StructuredBuffer<float4>                gPositions;
+[[vk::binding(12, 0)]] RWStructuredBuffer<float4>              gOutNormalDist;
+#endif
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void main(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID) {
+    uint idx = cynnlLinearThreadIndex(groupId, localId, 64u);
+    if (idx >= pc.count) {
+        return;
+    }
+
+    CynsdfDomainDesc dom = gDomain[0];
+    CynnlInlineEvalDesc nnDesc = gNnDesc[0];
+    float3 pWorld = gPositions[idx].xyz;
+
+    if (pc.allowCoarseEarlyOut != 0u && dom.hasCoarseGrid != 0u && pc.computeNormals == 0u) {
+        float dCoarse = cynsdfSampleCoarseGridWorld(dom, gCoarseGrid, pWorld);
+        float bandWorld = max(dom.narrowBandNorm * dom.domainScale, dom.coarseSafeMarginWorld);
+        if (abs(dCoarse) > bandWorld) {
+            gOutNormalDist[idx] = float4(0.0, 1.0, 0.0, dCoarse);
+            return;
+        }
+    }
+
+    float3 bMin = cynsdfBoundsMin(dom);
+    float3 bMax = cynsdfBoundsMax(dom);
+    float dBox = cynsdfDistanceOutsideBounds(dom, pWorld);
+    float3 clamped = clamp(pWorld, bMin, bMax);
+    float3 pNorm = (clamped - cynsdfDomainOrigin(dom)) * dom.invDomainScale;
+    float h = dom.eikonalStepNorm;
+    float lo = clamp(h, 1e-6, 0.49);
+    float3 c = clamp(pNorm, float3(lo, lo, lo), float3(1.0 - lo, 1.0 - lo, 1.0 - lo));
+
+#if !defined(CYNSDF_DP4A)
+    CynnlInlineBuffers net;
+    net.encodingSlices = gEncSlices;
+    net.gridLevels = gGridLevels;
+    net.encodingParamsFp16 = gEncParamsFp16;
+    net.mlpLayers = gMlpLayers;
+    net.mlpFp16 = gMlpFp16;
+    net.coopLayers = gCoopLayers;
+    net.coopWeights = gCoopWeights;
+    net.coopBiases = gCoopBiases;
+#endif
+
+    // Single cynnlEvalInline call site: iter 0 = center distance, iters 1..4 = tetrahedral normal vertices.
+    uint numIters = (pc.computeNormals != 0u) ? 5u : 1u;
+    float dClamped = 0.0;
+    float3 grad = float3(0.0, 0.0, 0.0);
+
+    for (uint iter = 0u; iter < numIters; ++iter) {
+        float3 qNorm = (iter == 0u) ? pNorm : (c + cynsdfTetraOffset(iter - 1u) * h);
+#if defined(CYNSDF_DP4A)
+        float inVec[CYNNL_MAX_HIDDEN];
+        float outVec[CYNNL_MAX_HIDDEN];
+        inVec[0] = clamp(qNorm.x, 0.0, 1.0);
+        inVec[1] = clamp(qNorm.y, 0.0, 1.0);
+        inVec[2] = clamp(qNorm.z, 0.0, 1.0);
+        cynnlEvalInlineDp4a(nnDesc, 0u, gEncSlices, gGridLevels, gEncParamsFp16,
+                            gMlpLayers, gInt8Weights, gInt8Scales, gMlpFp32, inVec, outVec);
+        float y = outVec[0];
+#else
+        float y = cynsdfEvalNeuralNorm(nnDesc, net, qNorm);
+#endif
+        if (iter == 0u) {
+            dClamped = y * dom.domainScale;
+        } else {
+            grad += cynsdfTetraOffset(iter - 1u) * y;
+        }
+    }
+
+    float dWorld = (dBox > 0.0) ? sqrt(dBox * dBox + max(dClamped, 0.0) * max(dClamped, 0.0)) : dClamped;
+    float3 nWorld = float3(0.0, 1.0, 0.0);
+    if (pc.computeNormals != 0u) {
+        float len = length(grad);
+        nWorld = (len > 1e-12) ? (grad / len) : float3(0.0, 1.0, 0.0);
+    }
+    gOutNormalDist[idx] = float4(nWorld, dWorld);
+}

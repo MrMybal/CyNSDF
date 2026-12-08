@@ -1,0 +1,126 @@
+// Copyright (c) 2026 CyNSDF Contributors
+// SPDX-License-Identifier: MIT
+
+#include "cynsdf/bake/baker.hpp"
+#include "cynsdf/core/cpu_session.hpp"
+#include "cynsdf/core/csg.hpp"
+
+#include <doctest/doctest.h>
+
+#include <cmath>
+#include <vector>
+
+TEST_CASE("Smooth CSG operators satisfy mathematical identities") {
+    // Hard limits when k == 0
+    CHECK(cynsdf::smin(0.2f, 0.5f, 0.0f) == doctest::Approx(0.2f));
+    CHECK(cynsdf::smax(0.2f, 0.5f, 0.0f) == doctest::Approx(0.5f));
+    CHECK(cynsdf::opSubtract(0.2f, -0.3f, 0.0f) == doctest::Approx(0.3f));
+    CHECK(cynsdf::opIntersect(0.2f, 0.5f, 0.0f) == doctest::Approx(0.5f));
+
+    // Smooth blend lowers smin strictly below min(a, b) when |a - b| < k
+    const float sm = cynsdf::smin(0.1f, 0.1f, 0.2f);
+    CHECK(sm == doctest::Approx(0.1f - 0.2f * 0.25f));
+    CHECK(sm < 0.1f);
+
+    // Smooth union is symmetric
+    CHECK(cynsdf::smin(0.12f, 0.19f, 0.2f) == doctest::Approx(cynsdf::smin(0.19f, 0.12f, 0.2f)));
+
+    // Smooth subtraction removes B from A
+    CHECK(cynsdf::opSubtract(-0.2f, -0.2f, 0.1f) > 0.0f);
+}
+
+TEST_CASE("CpuSdfSession collisions, soft shadows, AO, and multi-instance CSG") {
+    // Quick CPU bake of an analytic sphere for fast functional session testing
+    cynsdf::BakeOptions opts{};
+    opts.preset = cynsdf::SdfPreset::Tiny;
+    opts.backend = cynsdf::BakeBackend::Cpu;
+    opts.totalSteps = 350u;
+    opts.sdfBatchSize = 512u;
+    opts.eikonalBatchSize = 128u;
+    opts.samplePoolSize = 16384u;
+    opts.evalSampleCount = 1024u;
+    opts.coarseGridResolution = 16u;
+    opts.lossParams.huberDelta = 0.05f;
+
+    auto assetRes = cynsdf::bakeAnalyticSdf(cynsdf::AnalyticSceneType::Sphere, opts);
+    REQUIRE(assetRes.ok());
+
+    auto sessRes = cynsdf::CpuSdfSession::create(std::move(assetRes.value()));
+    REQUIRE(sessRes.ok());
+    const auto& sess = sessRes.value();
+
+    // 1. Elastic particle collision resolution: 64 particles penetrating the sphere
+    std::vector<cynsdf::ParticleState> particles(64u);
+    std::vector<cynsdf::CollisionResult> results(64u);
+    cynnl::Rng rng(555ull);
+    for (uint32_t i = 0; i < 64u; ++i) {
+        cynsdf::Vec3 dir = cynsdf::normalize({rng.nextUniform(-1, 1), rng.nextUniform(-1, 1), rng.nextUniform(-1, 1)});
+        // Place half penetrating inside r=0.65, half safely outside at r=1.4
+        const float distFromOrigin = (i < 32u) ? 0.58f : 1.40f;
+        particles[i].position = dir * distFromOrigin;
+        particles[i].radius = 0.05f;
+        particles[i].velocity = -dir * 2.0f;
+        particles[i].restitution = 0.5f;
+        particles[i].friction = 0.1f;
+    }
+
+    REQUIRE(sess.resolveParticleCollisions(particles, results, true, true).ok());
+
+    uint32_t penetratedCount = 0u;
+    for (uint32_t i = 0; i < 64u; ++i) {
+        if (i < 32u) {
+            CHECK(results[i].penetrated == 1u);
+            penetratedCount += results[i].penetrated;
+            // After elastic push-out, particle should have zero residual penetration (within small tolerance)
+            const float postDist = sess.evalDistance(particles[i].position, false);
+            CHECK(postDist >= particles[i].radius - 0.015f);
+            // Velocity should now point outward along normal
+            CHECK(cynsdf::dot(particles[i].velocity, results[i].contactNormal) > 0.0f);
+        } else {
+            CHECK(results[i].penetrated == 0u);
+        }
+    }
+    CHECK(penetratedCount == 32u);
+
+    // 2. Cone soft shadow & SDF AO: point on top (+Y) is lit, point directly beneath sphere (-Y) is shadowed
+    cynsdf::ShadowAoParams sp{};
+    sp.lightDir = {0.0f, 1.0f, 0.0f};
+    sp.shadowSteps = 16u;
+    sp.shadowPenumbraK = 10.0f;
+    sp.aoSteps = 5u;
+
+    const float litShadow = sess.traceSoftShadow({0.0f, 0.66f, 0.0f}, {0.0f, 1.0f, 0.0f}, sp);
+    const float darkShadow = sess.traceSoftShadow({0.0f, -0.85f, 0.0f}, {0.0f, 1.0f, 0.0f}, sp);
+    CHECK(litShadow > 0.85f);
+    CHECK(darkShadow < 0.25f);
+
+    const float openAo = sess.evalAmbientOcclusion({0.0f, 0.66f, 0.0f}, {0.0f, 1.0f, 0.0f}, sp);
+    CHECK(openAo > 0.80f);
+
+    // 3. Multi-instance smooth CSG: two offset spheres unioned & subtracted
+    const cynsdf::CpuSdfSession* sessions[1] = {&sess};
+    const cynsdf::SdfCsgInstance unionInst[2] = {
+        {0u, cynsdf::RigidTransform::fromTranslationRotationScale({-0.5f, 0.0f, 0.0f}, {0, 0, 0}, 1.0f),
+         cynsdf::CsgOp::Union, 0.0f},
+        {0u, cynsdf::RigidTransform::fromTranslationRotationScale({ 0.5f, 0.0f, 0.0f}, {0, 0, 0}, 1.0f),
+         cynsdf::CsgOp::SmoothUnion, 0.15f}
+    };
+    const float dMid = cynsdf::CpuSdfSession::evalCsgDistance(sessions, unionInst, {0.0f, 0.0f, 0.0f});
+    CHECK(dMid < -0.10f); // both spheres overlap at origin (each radius 0.65 at +/-0.5)
+
+    const cynsdf::SdfCsgInstance subInst[2] = {
+        {0u, cynsdf::RigidTransform::identity(), cynsdf::CsgOp::Union, 0.0f},
+        {0u, cynsdf::RigidTransform::fromTranslationRotationScale({0.0f, 0.0f, 0.0f}, {0, 0, 0}, 0.5f),
+         cynsdf::CsgOp::Subtract, 0.0f}
+    };
+    // Hollow shell: outer sphere (r=0.65) minus inner sphere (r=0.325)
+    // - Origin inside carved cavity -> strictly positive (> 0.15)
+    // - Shell wall at r=0.50        -> strictly negative (< -0.10)
+    // - Exterior at r=1.00          -> strictly positive (> 0.25)
+    const float dHollowCenter = cynsdf::CpuSdfSession::evalCsgDistance(sessions, subInst, {0.0f, 0.0f, 0.0f});
+    const float dHollowWall   = cynsdf::CpuSdfSession::evalCsgDistance(sessions, subInst, {0.50f, 0.0f, 0.0f});
+    const float dHollowOut    = cynsdf::CpuSdfSession::evalCsgDistance(sessions, subInst, {1.00f, 0.0f, 0.0f});
+    CHECK(dHollowCenter > 0.15f);
+    CHECK(dHollowWall < -0.10f);
+    CHECK(dHollowOut > 0.25f);
+}

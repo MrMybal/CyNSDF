@@ -1,0 +1,109 @@
+// Copyright (c) 2026 CyNSDF Contributors
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include "cynsdf/core/types.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <string_view>
+#include <vector>
+
+namespace cynsdf {
+
+// ---------------------------------------------------------------------------
+// Minimalist Clean-Room MIT Wavefront .OBJ Triangle Mesh + Exact CPU BVH SDF
+//
+// Computes exact unsigned distance via a bounding-volume hierarchy over triangles,
+// and exact interior/exterior sign via:
+//   - Angle-weighted pseudonormals (Baerentzen & Aanaes 2005) on closed manifold
+//     meshes in O(log T), OR
+//   - Generalized solid-angle winding number (Van Oosterom & Strackee / Jacobson
+//     et al.) as an exact robust method (also handles imperfect / non-manifold meshes).
+// ---------------------------------------------------------------------------
+struct TriangleMesh {
+    std::vector<Vec3> vertices;
+    std::vector<uint32_t> indices; // 3 * triangleCount
+
+    [[nodiscard]] uint32_t triangleCount() const noexcept {
+        return static_cast<uint32_t>(indices.size() / 3u);
+    }
+    [[nodiscard]] bool empty() const noexcept { return vertices.empty() || indices.size() < 3u; }
+    [[nodiscard]] Aabb computeBounds() const noexcept;
+};
+
+// Loads a Wavefront .obj mesh (supports v, f with v / v/vt / v//vn / v/vt/vn, negative indices, n-gon fan).
+[[nodiscard]] Result<TriangleMesh> loadObjFromString(std::string_view objText);
+[[nodiscard]] Result<TriangleMesh> loadObjFromFile(const std::filesystem::path& path);
+
+// Built-in procedural test meshes (closed, watertight, outward-facing CCW triangles).
+[[nodiscard]] TriangleMesh makeUnitCubeMesh(float halfExtent = 0.5f);
+[[nodiscard]] TriangleMesh makeIcosphereMesh(float radius = 0.5f, uint32_t subdivisions = 2u);
+[[nodiscard]] TriangleMesh makeTorusMesh(float majorRadius = 0.55f, float minorRadius = 0.2f,
+                                         uint32_t majorSegs = 32u, uint32_t minorSegs = 16u);
+
+enum class MeshSignMode : uint8_t {
+    Auto = 0,               // Angle-weighted pseudonormal when watertight manifold, else WindingNumber
+    AngleWeightedPseudo = 1,// O(log T) exact for watertight outward-oriented manifold meshes
+    WindingNumber = 2       // Exact solid-angle winding number (> 0.5 inside, <= 0.5 outside)
+};
+
+class MeshSdfEvaluator {
+public:
+    MeshSdfEvaluator() = default;
+
+    static Result<MeshSdfEvaluator> create(TriangleMesh mesh, MeshSignMode signMode = MeshSignMode::Auto);
+
+    [[nodiscard]] bool valid() const noexcept { return !nodes_.empty(); }
+    [[nodiscard]] bool isWatertightManifold() const noexcept { return watertightManifold_; }
+    [[nodiscard]] MeshSignMode activeSignMode() const noexcept { return activeSignMode_; }
+    [[nodiscard]] const Aabb& bounds() const noexcept { return bounds_; }
+    [[nodiscard]] const TriangleMesh& mesh() const noexcept { return mesh_; }
+
+    // Exact signed distance at world position p (negative inside, positive outside).
+    [[nodiscard]] float signedDistance(Vec3 p) const noexcept;
+
+    // Unsigned distance and closest point on mesh surface.
+    [[nodiscard]] float unsignedDistance(Vec3 p, Vec3* outClosestPoint = nullptr,
+                                         uint32_t* outTriIndex = nullptr) const noexcept;
+
+    // Generalized solid-angle winding number (1.0 inside, 0.0 outside for watertight meshes).
+    [[nodiscard]] float windingNumber(Vec3 p) const noexcept;
+
+    // Sample uniform random points directly on the mesh surface (weighted by triangle area).
+    [[nodiscard]] Vec3 sampleSurfacePoint(cynnl::Rng& rng, Vec3* outNormal = nullptr) const noexcept;
+
+private:
+    struct BvhNode {
+        Aabb bounds{};
+        uint32_t leftOrFirst = 0; // left child index if count == 0, else first tri in triOrder_
+        uint32_t rightChild = 0;  // right child index if count == 0
+        uint32_t count = 0;       // 0 = internal node, >0 = leaf triangle count
+    };
+
+    struct TriData {
+        Vec3 a, b, c;
+        Vec3 faceNormal;
+        Vec3 edgeNormalAB;
+        Vec3 edgeNormalBC;
+        Vec3 edgeNormalCA;
+        uint32_t i0 = 0, i1 = 0, i2 = 0;
+    };
+
+    void buildBvh();
+    uint32_t buildNode(uint32_t start, uint32_t count);
+    void computePseudoNormals();
+
+    TriangleMesh mesh_;
+    Aabb bounds_{};
+    std::vector<TriData> tris_;
+    std::vector<Vec3> vertexPseudoNormals_;
+    std::vector<uint32_t> triOrder_;
+    std::vector<BvhNode> nodes_;
+    std::vector<float> triAreaCdf_;
+    bool watertightManifold_ = false;
+    MeshSignMode activeSignMode_ = MeshSignMode::WindingNumber;
+};
+
+} // namespace cynsdf
