@@ -53,13 +53,20 @@ class MeshSdfEvaluator {
 public:
     MeshSdfEvaluator() = default;
 
+    // Parts of the mesh that enclose a negative volume (all triangles facing inward, e.g. after a
+    // left-handed conversion) are turned over first, whatever the sign mode: see
+    // reorientedTriangleCount(). A shell nested in solid material faces inward on purpose (cavity)
+    // and is kept. Open sheets enclose no volume and are never turned over.
     static Result<MeshSdfEvaluator> create(TriangleMesh mesh, MeshSignMode signMode = MeshSignMode::Auto);
 
     [[nodiscard]] bool valid() const noexcept { return !nodes_.empty(); }
     [[nodiscard]] bool isWatertightManifold() const noexcept { return watertightManifold_; }
     [[nodiscard]] MeshSignMode activeSignMode() const noexcept { return activeSignMode_; }
     [[nodiscard]] const Aabb& bounds() const noexcept { return bounds_; }
+    // The input mesh: same vertices and triangle order, with the reoriented triangles turned over.
     [[nodiscard]] const TriangleMesh& mesh() const noexcept { return mesh_; }
+    // Triangles turned over by create() because they faced inward (0 = the mesh was fine).
+    [[nodiscard]] uint32_t reorientedTriangleCount() const noexcept { return reorientedTriangles_; }
 
     // Exact signed distance at world position p (negative inside, positive outside).
     [[nodiscard]] float signedDistance(Vec3 p) const noexcept;
@@ -91,6 +98,7 @@ private:
         uint32_t i0 = 0, i1 = 0, i2 = 0;
     };
 
+    void orientOutward();
     void buildBvh();
     uint32_t buildNode(uint32_t start, uint32_t count);
     void computePseudoNormals();
@@ -102,6 +110,7 @@ private:
     std::vector<uint32_t> triOrder_;
     std::vector<BvhNode> nodes_;
     std::vector<float> triAreaCdf_;
+    uint32_t reorientedTriangles_ = 0;
     bool watertightManifold_ = false;
     MeshSignMode activeSignMode_ = MeshSignMode::WindingNumber;
 };

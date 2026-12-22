@@ -458,6 +458,10 @@ Result<SdfAsset> bakeMeshSdf(
         return evalRes.status();
     }
     const auto& eval = evalRes.value();
+    if (eval.reorientedTriangleCount() > 0u) {
+        std::fprintf(stderr, "[cynsdf-bake] warning: %u of %u triangles faced inward and were turned over (%s)\n",
+                     eval.reorientedTriangleCount(), eval.mesh().triangleCount(), objPath.string().c_str());
+    }
     return bakeSdf(
         [&eval](Vec3 p) { return eval.signedDistance(p); },
         eval.bounds(),

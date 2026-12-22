@@ -11,6 +11,7 @@
 #include <map>
 #include <numeric>
 #include <sstream>
+#include <utility>
 
 namespace cynsdf {
 
@@ -124,6 +125,56 @@ uint64_t undirectedEdgeKey(uint32_t u, uint32_t v) noexcept {
     const uint32_t lo = std::min(u, v);
     const uint32_t hi = std::max(u, v);
     return (static_cast<uint64_t>(lo) << 32u) | static_cast<uint64_t>(hi);
+}
+
+struct Vec3d {
+    double x = 0.0, y = 0.0, z = 0.0;
+};
+Vec3d operator-(Vec3d a, Vec3d b) noexcept { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+Vec3d toDouble(Vec3 v) noexcept { return {v.x, v.y, v.z}; }
+double dot(Vec3d a, Vec3d b) noexcept { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Vec3d cross(Vec3d a, Vec3d b) noexcept {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+// Volume enclosed by a set of oriented triangles, measured from `origin`: positive when they face
+// outward. Without a closed surface it depends on the point it is measured from, by
+// -dot(point - origin, areaVector) / 3.
+struct SignedVolume {
+    double volume = 0.0;
+    Vec3d areaVector{};
+    double area = 0.0;
+
+    void add(Vec3d a, Vec3d b, Vec3d c) noexcept { // relative to origin
+        const Vec3d n = cross(b - a, c - a);
+        volume += dot(a, n) / 6.0;
+        areaVector = {areaVector.x + 0.5 * n.x, areaVector.y + 0.5 * n.y, areaVector.z + 0.5 * n.z};
+        area += 0.5 * std::sqrt(dot(n, n));
+    }
+    void add(const SignedVolume& o) noexcept {
+        volume += o.volume;
+        areaVector = {areaVector.x + o.areaVector.x, areaVector.y + o.areaVector.y, areaVector.z + o.areaVector.z};
+        area += o.area;
+    }
+
+    // True when the volume is negative from every point of `box`: certainly inside out, even with
+    // holes. An open sheet has both signs in its own box, so it never qualifies.
+    [[nodiscard]] bool insideOut(const Aabb& box, Vec3d origin) const noexcept {
+        const Vec3d c = toDouble(box.center()) - origin;
+        const Vec3d h = toDouble(box.extent() * 0.5f);
+        const double largest = volume - dot(c, areaVector) / 3.0 +
+                               (h.x * std::fabs(areaVector.x) + h.y * std::fabs(areaVector.y) +
+                                h.z * std::fabs(areaVector.z)) / 3.0;
+        return largest < -1e-6 * area * std::sqrt(dot(h, h));
+    }
+};
+
+uint32_t findRoot(std::vector<uint32_t>& parent, uint32_t v) noexcept {
+    while (parent[v] != v) {
+        parent[v] = parent[parent[v]];
+        v = parent[v];
+    }
+    return v;
 }
 
 } // namespace
@@ -339,6 +390,8 @@ Result<MeshSdfEvaluator> MeshSdfEvaluator::create(TriangleMesh mesh, MeshSignMod
         return Status::error(StatusCode::InvalidArgument, "MeshSdfEvaluator: degenerate mesh bounds");
     }
 
+    eval.orientOutward();
+
     const uint32_t triCount = eval.mesh_.triangleCount();
     eval.tris_.resize(triCount);
     eval.triAreaCdf_.resize(triCount);
@@ -376,6 +429,111 @@ Result<MeshSdfEvaluator> MeshSdfEvaluator::create(TriangleMesh mesh, MeshSignMod
         eval.activeSignMode_ = signMode;
     }
     return eval;
+}
+
+void MeshSdfEvaluator::orientOutward() {
+    const uint32_t triCount = mesh_.triangleCount();
+    const Vec3d origin = toDouble(bounds_.center());
+
+    // 1. Connected parts of the mesh (triangles sharing vertices)
+    std::vector<uint32_t> parent(mesh_.vertices.size());
+    std::iota(parent.begin(), parent.end(), 0u);
+    for (uint32_t t = 0; t < triCount; ++t) {
+        const uint32_t root = findRoot(parent, mesh_.indices[3u * t]);
+        parent[findRoot(parent, mesh_.indices[3u * t + 1u])] = root;
+        parent[findRoot(parent, mesh_.indices[3u * t + 2u])] = root;
+    }
+
+    struct Part {
+        SignedVolume volume;
+        Aabb bounds{};
+        Vec3 extremeVertex{}; // largest x
+        bool turned = false;
+    };
+    std::vector<Part> parts;
+    std::vector<uint32_t> partOfRoot(parent.size(), ~0u);
+    std::vector<uint32_t> triPart(triCount);
+    SignedVolume total;
+    for (uint32_t t = 0; t < triCount; ++t) {
+        uint32_t& part = partOfRoot[findRoot(parent, mesh_.indices[3u * t])];
+        const Vec3 first = mesh_.vertices[mesh_.indices[3u * t]];
+        if (part == ~0u) {
+            part = static_cast<uint32_t>(parts.size());
+            parts.push_back({{}, {first, first}, first, false});
+        }
+        triPart[t] = part;
+        Part& p = parts[part];
+        Vec3d corner[3];
+        for (uint32_t k = 0; k < 3u; ++k) {
+            const Vec3 v = mesh_.vertices[mesh_.indices[3u * t + k]];
+            corner[k] = toDouble(v) - origin;
+            p.bounds.min = minVec(p.bounds.min, v);
+            p.bounds.max = maxVec(p.bounds.max, v);
+            if (v.x > p.extremeVertex.x) p.extremeVertex = v;
+        }
+        p.volume.add(corner[0], corner[1], corner[2]);
+    }
+    for (const Part& p : parts) {
+        total.add(p.volume);
+    }
+
+    auto turnOver = [&](auto&& isTurned) {
+        for (uint32_t t = 0; t < triCount; ++t) {
+            if (isTurned(triPart[t])) {
+                std::swap(mesh_.indices[3u * t + 1u], mesh_.indices[3u * t + 2u]);
+            }
+        }
+        for (uint32_t i = 0; i < parts.size(); ++i) {
+            if (isTurned(i)) {
+                SignedVolume& v = parts[i].volume;
+                v.volume = -v.volume;
+                v.areaVector = Vec3d{} - v.areaVector;
+                parts[i].turned = !parts[i].turned;
+            }
+        }
+    };
+    auto winding = [&](Vec3 p, uint32_t onlyPart) {
+        double omega = 0.0;
+        for (uint32_t t = 0; t < triCount; ++t) {
+            if (onlyPart == ~0u || triPart[t] == onlyPart) {
+                omega += triangleSolidAngle(p, mesh_.vertices[mesh_.indices[3u * t]],
+                                            mesh_.vertices[mesh_.indices[3u * t + 1u]],
+                                            mesh_.vertices[mesh_.indices[3u * t + 2u]]);
+            }
+        }
+        return omega / (4.0 * static_cast<double>(kPi));
+    };
+
+    // 2. The whole mesh is inside out
+    if (total.insideOut(bounds_, origin)) {
+        turnOver([](uint32_t) { return true; });
+    }
+
+    // 3. Some parts still are. Just outside such a part, the winding number tells what surrounds
+    //    it: solid material (1, a cavity: right as it is), nothing (0: turn it over, with the parts
+    //    it contains), or another inverted part (-1: turned over along with that one).
+    for (uint32_t i = 0; parts.size() > 1u && i < parts.size(); ++i) {
+        const Part& part = parts[i];
+        if (!part.volume.insideOut(part.bounds, origin)) {
+            continue;
+        }
+        Vec3 outside = part.extremeVertex;
+        outside.x += 1e-5f * length(part.bounds.extent()) + 5e-7f * std::fabs(outside.x);
+        if (std::fabs(winding(outside, ~0u)) > 0.5) {
+            continue;
+        }
+        std::vector<uint8_t> turned(parts.size(), 0u);
+        for (uint32_t j = 0; j < parts.size(); ++j) {
+            turned[j] = (j == i || (part.bounds.distanceOutside(parts[j].bounds.min) == 0.0f &&
+                                    part.bounds.distanceOutside(parts[j].bounds.max) == 0.0f &&
+                                    std::fabs(winding(parts[j].extremeVertex, i)) > 0.5)) ? 1u : 0u;
+        }
+        turnOver([&](uint32_t j) { return turned[j] != 0u; });
+    }
+
+    for (uint32_t t = 0; t < triCount; ++t) {
+        reorientedTriangles_ += parts[triPart[t]].turned ? 1u : 0u;
+    }
 }
 
 void MeshSdfEvaluator::computePseudoNormals() {
