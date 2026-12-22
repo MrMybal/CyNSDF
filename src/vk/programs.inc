@@ -10,6 +10,8 @@ CYNSDF_PROGRAM(sdf_collision_fp16,       "sdf_particle_collision.slang",  "main"
 CYNSDF_PROGRAM(sdf_collision_coopvec,    "sdf_particle_collision.slang",  "main", "spirv_1_6", "spvCooperativeVectorNV", "CYNSDF_COOPVEC=1 CYNSDF_COOPVEC_SDF_FAST=1")
 CYNSDF_PROGRAM(sdf_shadow_ao_fp16,       "sdf_soft_shadow_ao.slang",      "main", "spirv_1_6", "",                       "")
 CYNSDF_PROGRAM(sdf_shadow_ao_coopvec,    "sdf_soft_shadow_ao.slang",      "main", "spirv_1_6", "spvCooperativeVectorNV", "CYNSDF_COOPVEC=1 CYNSDF_COOPVEC_SDF_FAST=1")
+CYNSDF_PROGRAM(sdf_raycast_fp16,         "sdf_raycast.slang",             "main", "spirv_1_6", "",                       "")
+CYNSDF_PROGRAM(sdf_raycast_coopvec,      "sdf_raycast.slang",             "main", "spirv_1_6", "spvCooperativeVectorNV", "CYNSDF_COOPVEC=1 CYNSDF_COOPVEC_SDF_FAST=1")
 CYNSDF_PROGRAM(sdf_csg_eval_fp16,        "sdf_csg_eval.slang",            "main", "spirv_1_6", "",                       "")
 CYNSDF_PROGRAM(sdf_csg_eval_coopvec,     "sdf_csg_eval.slang",            "main", "spirv_1_6", "spvCooperativeVectorNV", "CYNSDF_COOPVEC=1 CYNSDF_COOPVEC_SDF_FAST=1")
 CYNSDF_PROGRAM(sdf_pack_eikonal_batch,   "sdf_pack_eikonal_batch.slang",  "main", "spirv_1_6", "",                       "")

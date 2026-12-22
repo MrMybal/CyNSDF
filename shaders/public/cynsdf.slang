@@ -9,6 +9,7 @@
 // Exposes:
 //   - cynsdfEvalDistance     : hybrid CoarseGrid3D early-out + CyNNL neural SDF evaluation
 //   - cynsdfEvalNormalTetra  : unbiased 4-point regular tetrahedral normal (single-call-site loop)
+//   - cynsdfRaycast          : first point where a ray enters the solid, with its normal
 //   - cynsdfTraceSoftShadow  : cone-traced soft shadows (8-16 steps, zero RT cores)
 //   - cynsdfEvalAo           : long-range SDF ambient occlusion (4-6 steps)
 //   - cynsdfSmin / cynsdfSmax / cynsdfOpSubtract / cynsdfOpIntersect : smooth CSG operators
@@ -78,6 +79,33 @@ public struct CynsdfCollisionResult {
     public uint usedNeural;
     public uint pad0;
     public uint pad1;
+};
+
+public struct CynsdfRay {
+    public float originX;
+    public float originY;
+    public float originZ;
+    public float maxDistance;
+    public float directionX; // any length
+    public float directionY;
+    public float directionZ;
+    public uint pad0;
+};
+
+public struct CynsdfRayHit {
+    public float positionX;
+    public float positionY;
+    public float positionZ;
+    public float distance; // the ray's maxDistance on a miss
+    public float normalX;
+    public float normalY;
+    public float normalZ;
+    public uint hit;
+};
+
+public struct CynsdfRaycastParams {
+    public uint maxSteps;
+    public uint useCoarseEarlyOut;
 };
 
 public struct CynsdfShadowAoParams {
@@ -444,6 +472,195 @@ public float3 cynsdfEvalNormalTetra(
     }
     float len = length(g);
     return (len > 1e-12) ? (g / len) : float3(0.0, 1.0, 0.0);
+}
+
+// ---------------------------------------------------------------------------
+// Raycast (matches CpuSdfSession::raycast in core/cpu_session.cpp)
+// ---------------------------------------------------------------------------
+static const float kCynsdfRayMinStep = 1e-3;   // normalized units
+static const float kCynsdfRayPrecision = 1e-5; // normalized units
+static const float kCynsdfRayStepRatio = 0.9;  // the network is not exactly 1-Lipschitz
+static const uint kCynsdfRayMaxBisections = 12u;
+
+static const uint kCynsdfRayMarching = 0u;
+static const uint kCynsdfRayRefining = 1u;
+static const uint kCynsdfRayNormal = 2u;
+static const uint kCynsdfRayDone = 3u;
+
+struct CynsdfRayMarch {
+    float3 start; // where the ray enters the domain, tNear away from its origin
+    float3 dir;
+    float tNear;
+    float tEnd;
+    float t;        // next sample, from start
+    float tOutside; // last point known to be outside the solid
+    float tInside;
+    uint phase;
+    uint count;     // steps, bisections or normal samples done in this phase
+    uint maxSteps;
+    bool useCoarse;
+    float3 gradient;
+    CynsdfRayHit result;
+};
+
+float3 cynsdfRayPoint(CynsdfRayMarch m, CynsdfDomainDesc dom, float t) {
+    float3 p = clamp(m.start + m.dir * t, cynsdfBoundsMin(dom), cynsdfBoundsMax(dom));
+    return (p - cynsdfDomainOrigin(dom)) * dom.invDomainScale;
+}
+
+CynsdfRayMarch cynsdfBeginRay(CynsdfDomainDesc dom, CynsdfRay ray, CynsdfRaycastParams params) {
+    CynsdfRayMarch m;
+    m.result.positionX = 0.0; m.result.positionY = 0.0; m.result.positionZ = 0.0;
+    m.result.distance = ray.maxDistance;
+    m.result.normalX = 0.0; m.result.normalY = 1.0; m.result.normalZ = 0.0;
+    m.result.hit = 0u;
+
+    float3 origin = float3(ray.originX, ray.originY, ray.originZ);
+    float3 dir = float3(ray.directionX, ray.directionY, ray.directionZ);
+    float dirLength = length(dir);
+    bool usable = dirLength > 0.0 && isfinite(dirLength) && isfinite(dot(origin, origin));
+    m.dir = usable ? dir / dirLength : float3(0.0, 0.0, 1.0);
+
+    // The surface is inside the domain: keep that part of the ray, measured from where it starts.
+    float3 inv = 1.0 / float3(abs(m.dir.x) > 1e-12 ? m.dir.x : 1e-12,
+                              abs(m.dir.y) > 1e-12 ? m.dir.y : 1e-12,
+                              abs(m.dir.z) > 1e-12 ? m.dir.z : 1e-12);
+    float3 t0 = (cynsdfBoundsMin(dom) - origin) * inv;
+    float3 t1 = (cynsdfBoundsMax(dom) - origin) * inv;
+    float3 lo = min(t0, t1);
+    float3 hi = max(t0, t1);
+    m.tNear = max(0.0, max(lo.x, max(lo.y, lo.z)));
+    float tFar = min(ray.maxDistance, min(hi.x, min(hi.y, hi.z)));
+
+    m.start = origin + m.dir * m.tNear;
+    m.tEnd = tFar - m.tNear;
+    m.t = 0.0;
+    m.tOutside = 0.0;
+    m.tInside = 0.0;
+    m.phase = (usable && m.tNear <= tFar) ? kCynsdfRayMarching : kCynsdfRayDone;
+    m.count = 0u;
+    m.maxSteps = max(params.maxSteps, 1u);
+    m.useCoarse = params.useCoarseEarlyOut != 0u && dom.hasCoarseGrid != 0u;
+    m.gradient = float3(0.0, 0.0, 0.0);
+    return m;
+}
+
+// Step to t + advance, or end of the march.
+void cynsdfRayStep(inout CynsdfRayMarch m, CynsdfDomainDesc dom, float advance) {
+    m.tOutside = m.t;
+    ++m.count;
+    if (m.t >= m.tEnd || m.count >= m.maxSteps) {
+        m.phase = kCynsdfRayDone;
+        return;
+    }
+    m.t = min(m.t + max(advance, kCynsdfRayMinStep * dom.domainScale), m.tEnd);
+}
+
+// The hit is found: its normal is next.
+void cynsdfRayFound(inout CynsdfRayMarch m) {
+    float3 p = m.start + m.dir * m.tOutside;
+    m.result.positionX = p.x;
+    m.result.positionY = p.y;
+    m.result.positionZ = p.z;
+    m.result.distance = m.tNear + m.tOutside;
+    m.result.hit = 1u;
+    m.phase = kCynsdfRayNormal;
+    m.count = 0u;
+}
+
+// Where to evaluate the network next, or false when the ray is finished.
+bool cynsdfNextRaySample<TBytes : ICynnlBytes>(
+    inout CynsdfRayMarch m, CynsdfDomainDesc dom, TBytes coarseFp16, out float3 pNorm)
+{
+    // Empty space, crossed with the coarse grid alone
+    while (m.phase == kCynsdfRayMarching && m.useCoarse) {
+        float dc = cynsdfSampleCoarseGridWorld(dom, coarseFp16, m.start + m.dir * m.t);
+        if (dc <= dom.coarseSafeMarginWorld * 1.5) {
+            break;
+        }
+        cynsdfRayStep(m, dom, dc - dom.coarseSafeMarginWorld);
+    }
+    pNorm = cynsdfRayPoint(m, dom, m.phase == kCynsdfRayNormal ? m.tOutside : m.t);
+    if (m.phase == kCynsdfRayNormal) {
+        float h = dom.eikonalStepNorm;
+        float edge = clamp(h, 1e-6, 0.49);
+        pNorm = clamp(pNorm, float3(edge, edge, edge), float3(1.0 - edge, 1.0 - edge, 1.0 - edge)) +
+                cynsdfTetraOffset(m.count) * h;
+    }
+    return m.phase != kCynsdfRayDone;
+}
+
+void cynsdfAdvanceRay(inout CynsdfRayMarch m, CynsdfDomainDesc dom, float dNorm) {
+    if (m.phase == kCynsdfRayMarching) {
+        if (dNorm > 0.0) {
+            cynsdfRayStep(m, dom, kCynsdfRayStepRatio * dNorm * dom.domainScale);
+            return;
+        }
+        m.tInside = m.t;
+        m.phase = kCynsdfRayRefining;
+        m.count = 0u;
+    } else if (m.phase == kCynsdfRayRefining) {
+        if (dNorm <= 0.0) {
+            m.tInside = m.t;
+        } else {
+            m.tOutside = m.t;
+        }
+        ++m.count;
+    } else {
+        m.gradient += cynsdfTetraOffset(m.count) * dNorm;
+        ++m.count;
+        if (m.count == 4u) {
+            float len = length(m.gradient);
+            if (len > 1e-12) {
+                m.result.normalX = m.gradient.x / len;
+                m.result.normalY = m.gradient.y / len;
+                m.result.normalZ = m.gradient.z / len;
+            }
+            m.phase = kCynsdfRayDone;
+        }
+        return;
+    }
+    if (m.count >= kCynsdfRayMaxBisections || m.tInside - m.tOutside <= kCynsdfRayPrecision * dom.domainScale) {
+        cynsdfRayFound(m);
+    } else {
+        m.t = 0.5 * (m.tOutside + m.tInside);
+    }
+}
+
+// First point where a ray enters the solid, with its normal. A ray starting inside hits at distance
+// 0. Solids thinner than 1/1000 of the domain can be missed.
+public CynsdfRayHit cynsdfRaycast<TBytes : ICynnlBytes>(
+    CynsdfDomainDesc dom,
+    CynnlInlineEvalDesc nnDesc,
+    CynnlInlineBuffers net,
+    TBytes coarseFp16,
+    CynsdfRay ray,
+    CynsdfRaycastParams params)
+{
+    CynsdfRayMarch march = cynsdfBeginRay(dom, ray, params);
+    float3 pNorm;
+    // One network call site for the march, the refinement of the hit and its normal.
+    while (cynsdfNextRaySample(march, dom, coarseFp16, pNorm)) {
+        cynsdfAdvanceRay(march, dom, cynsdfEvalNeuralNorm(nnDesc, net, pNorm));
+    }
+    return march.result;
+}
+
+public CynsdfRayHit cynsdfRaycast<TBytes : ICynnlBytes>(
+    CynsdfDomainDesc dom,
+    CynnlInlineEvalDesc nnDesc,
+    CynnlInlineAddresses net,
+    TBytes coarseFp16,
+    CynsdfRay ray,
+    CynsdfRaycastParams params)
+{
+    CynsdfRayMarch march = cynsdfBeginRay(dom, ray, params);
+    float3 pNorm;
+    // One network call site for the march, the refinement of the hit and its normal.
+    while (cynsdfNextRaySample(march, dom, coarseFp16, pNorm)) {
+        cynsdfAdvanceRay(march, dom, cynsdfEvalNeuralNorm(nnDesc, net, pNorm));
+    }
+    return march.result;
 }
 
 // ---------------------------------------------------------------------------

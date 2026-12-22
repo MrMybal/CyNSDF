@@ -79,6 +79,7 @@ struct VkSdfSession::Impl {
     cynnl::vk::ComputeKernel queryKernel;
     cynnl::vk::ComputeKernel collisionKernel;
     cynnl::vk::ComputeKernel shadowAoKernel;
+    cynnl::vk::ComputeKernel raycastKernel;
     cynnl::vk::ComputeKernel csgKernel;
     cynnl::vk::ComputeKernel indirectDispatchKernel;
 
@@ -584,6 +585,55 @@ Status VkSdfSession::recordSoftShadowAo(
     }
     const uint64_t groups = (static_cast<uint64_t>(pixelCount) + 63ull) / 64ull;
     impl_->shadowAoKernel.dispatchLinear(cmd, groups);
+    return Status::success();
+}
+
+Status VkSdfSession::recordRaycast(
+    VkCommandBuffer cmd,
+    cynnl::vk::BufferSlice raysBuf,
+    cynnl::vk::BufferSlice hitsBuf,
+    uint32_t rayCount,
+    const RaycastParams& params)
+{
+    if (!impl_) return Status::error(StatusCode::InvalidArgument, "VkSdfSession: uninitialized");
+    if (rayCount == 0u) return Status::success();
+    if (auto st = impl_->ensureKernel(impl_->raycastKernel,
+                                      impl_->useCoopVec ? "sdf_raycast_coopvec" : "sdf_raycast_fp16",
+                                      13u, 16u); !st.ok()) {
+        return st;
+    }
+
+    const auto bindings = cynnl::vk::inlineInferBindings(impl_->network, impl_->useEma);
+    auto validOrDummy = [&](cynnl::vk::InlineBinding b) -> cynnl::vk::BufferSlice {
+        const auto s = bindings[b];
+        return s.valid() ? s : impl_->dummyU32Buf.slice();
+    };
+
+    const cynnl::vk::BufferSlice bufs[13] = {
+        impl_->domainDescBuf.slice(),
+        impl_->nnDescBuf.slice(),
+        impl_->coarseGridBuf.slice(),
+        validOrDummy(cynnl::vk::InlineBinding::EncodingSlices),
+        validOrDummy(cynnl::vk::InlineBinding::GridLevels),
+        validOrDummy(cynnl::vk::InlineBinding::EncodingParamsFp16),
+        validOrDummy(cynnl::vk::InlineBinding::MlpLayers),
+        validOrDummy(cynnl::vk::InlineBinding::MlpFp16),
+        validOrDummy(cynnl::vk::InlineBinding::CoopLayers),
+        validOrDummy(cynnl::vk::InlineBinding::CoopWeights),
+        validOrDummy(cynnl::vk::InlineBinding::CoopBiases),
+        raysBuf,
+        hitsBuf
+    };
+    struct { uint32_t rayCount, maxSteps, useCoarse, pad0; } pc{
+        rayCount, params.maxSteps, params.useCoarseEarlyOut, 0u
+    };
+
+    impl_->ctx.barrierAllComputeTransfer(cmd);
+    if (auto st = impl_->raycastKernel.bind(cmd, bufs, &pc, sizeof(pc), &impl_->arena); !st.ok()) {
+        return st;
+    }
+    const uint64_t groups = (static_cast<uint64_t>(rayCount) + 63ull) / 64ull;
+    impl_->raycastKernel.dispatchLinear(cmd, groups);
     return Status::success();
 }
 

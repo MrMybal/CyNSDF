@@ -331,6 +331,95 @@ Status CpuSdfSession::resolveParticleCollisions(
     return Status::success();
 }
 
+// Matches cynsdfRaycast in shaders/public/cynsdf.slang.
+SdfRayHit CpuSdfSession::raycast(const SdfRay& ray, const RaycastParams& params, cynnl::CpuPrecisionMode mode) const {
+    // Normalized units: shortest step, where to stop refining a hit, and share of the distance taken
+    // as a step (the network is not exactly 1-Lipschitz).
+    constexpr float kMinStep = 1e-3f;
+    constexpr float kPrecision = 1e-5f;
+    constexpr float kStepRatio = 0.9f;
+    constexpr uint32_t kMaxBisections = 12u;
+
+    SdfRayHit out{};
+    out.distance = ray.maxDistance;
+    const float dirLength = length(ray.direction);
+    if (!valid() || !(dirLength > 0.0f) || !std::isfinite(dirLength) || !std::isfinite(lengthSq(ray.origin))) {
+        return out;
+    }
+    const Vec3 dir = ray.direction * (1.0f / dirLength);
+    const SdfDomain& dom = asset_.meta.domain;
+
+    // The surface is inside the domain: keep that part of the ray, measured from where it starts.
+    float tNear = 0.0f, tFar = ray.maxDistance;
+    for (uint32_t axis = 0; axis < 3u; ++axis) {
+        const float inv = 1.0f / ((std::fabs(dir[axis]) > 1e-12f) ? dir[axis] : 1e-12f);
+        const float t0 = (dom.bounds.min[axis] - ray.origin[axis]) * inv;
+        const float t1 = (dom.bounds.max[axis] - ray.origin[axis]) * inv;
+        tNear = std::max(tNear, std::min(t0, t1));
+        tFar = std::min(tFar, std::max(t0, t1));
+    }
+    if (!(tNear <= tFar)) {
+        return out;
+    }
+    const Vec3 start = ray.origin + dir * tNear;
+    const float tEnd = tFar - tNear;
+
+    const bool useCoarse = (params.useCoarseEarlyOut != 0u) && asset_.coarseGrid.valid();
+    const float coarseMargin = useCoarse ? asset_.coarseGrid.safeEarlyOutMarginWorld() : 0.0f;
+
+    float t = 0.0f;
+    float tOutside = 0.0f; // last point known to be outside the solid
+    bool found = false;
+    for (uint32_t s = 0; s < std::max(params.maxSteps, 1u); ++s) {
+        const Vec3 p = start + dir * t;
+        const float dc = useCoarse ? asset_.coarseGrid.sampleWorld(p) : 0.0f;
+        const bool usedCoarse = useCoarse && dc > coarseMargin * 1.5f;
+        const float d = usedCoarse ? dc - coarseMargin : evalDistance(p, false, mode);
+        if (d <= 0.0f) {
+            found = true;
+            break;
+        }
+        tOutside = t;
+        if (t >= tEnd) {
+            break;
+        }
+        t = std::min(t + std::max(usedCoarse ? d : kStepRatio * d, kMinStep * dom.scale), tEnd);
+    }
+    if (!found) {
+        return out;
+    }
+    float tInside = t;
+    for (uint32_t i = 0; i < kMaxBisections && tInside - tOutside > kPrecision * dom.scale; ++i) {
+        const float mid = 0.5f * (tOutside + tInside);
+        (evalDistance(start + dir * mid, false, mode) <= 0.0f ? tInside : tOutside) = mid;
+    }
+    out.position = start + dir * tOutside;
+    out.distance = tNear + tOutside;
+    out.normal = evalNormalTetra(out.position, 0.0f, mode);
+    out.hit = 1u;
+    return out;
+}
+
+Status CpuSdfSession::raycastBatch(
+    std::span<const SdfRay> rays,
+    std::span<SdfRayHit> outHits,
+    const RaycastParams& params,
+    cynnl::CpuPrecisionMode mode) const
+{
+    if (!valid()) {
+        return Status::error(StatusCode::InvalidArgument, "CpuSdfSession: invalid session");
+    }
+    if (outHits.size() < rays.size()) {
+        return Status::error(StatusCode::InvalidArgument, "raycastBatch: outHits too small");
+    }
+    cynnl::parallelFor(static_cast<uint32_t>(rays.size()), [&](uint32_t begin, uint32_t end, uint32_t) {
+        for (uint32_t i = begin; i < end; ++i) {
+            outHits[i] = raycast(rays[i], params, mode);
+        }
+    }, 64u);
+    return Status::success();
+}
+
 float CpuSdfSession::traceSoftShadow(
     Vec3 worldPos, Vec3 surfaceNormal, const ShadowAoParams& params, cynnl::CpuPrecisionMode mode) const
 {

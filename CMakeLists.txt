@@ -191,6 +191,7 @@ if(CYNSDF_BUILD_TESTS)
         tests/cpu/test_mesh_sdf.cpp
         tests/cpu/test_eikonal_grad.cpp
         tests/cpu/test_csg_and_session.cpp
+        tests/cpu/test_raycast.cpp
         tests/cpu/test_bake_cpu.cpp
     )
     target_link_libraries(cynsdf-tests-cpu PRIVATE cynsdf::bake doctest::doctest)

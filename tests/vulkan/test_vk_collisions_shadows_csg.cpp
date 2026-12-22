@@ -6,6 +6,8 @@
 #include "cynsdf/vk/vk_baker.hpp"
 #include "cynsdf/vk/vk_session.hpp"
 
+#include "gpu_test_utils.hpp"
+
 #include <cynnl/vk/buffer.hpp>
 #include <cynnl/vk/headless_host.hpp>
 #include <doctest/doctest.h>
@@ -155,6 +157,7 @@ TEST_CASE("GPU Soft Shadows + AO match exact analytic reference and GPU CSG matc
     std::vector<cynsdf::Vec4> gPos(kPx), gNorm(kPx);
     std::vector<cynsdf::Vec3> cpuPos(kPx), cpuNorm(kPx);
     std::vector<float> exactShadow(kPx, 1.0f), exactAo(kPx, 1.0f);
+    std::vector<cynsdf::vk::GpuRay> cameraRays(kPx);
 
     cynsdf::ShadowAoParams sp{};
     sp.lightDir = cynsdf::normalize({0.6f, 0.75f, 0.4f});
@@ -188,6 +191,7 @@ TEST_CASE("GPU Soft Shadows + AO match exact analytic reference and GPU CSG matc
                 t += d;
             }
             const uint32_t idx = y * kW + x;
+            cameraRays[idx] = cynsdf::vk::toGpuRay({camPos, rd});
             if (hit) {
                 const cynsdf::Vec3 p = camPos + rd * t;
                 const cynsdf::Vec3 n = cynsdf::evalAnalyticNormal(cynsdf::AnalyticSceneType::CaveOverhangScene, p);
@@ -262,6 +266,64 @@ TEST_CASE("GPU Soft Shadows + AO match exact analytic reference and GPU CSG matc
                 validPx, shadowMae, aoMae);
     CHECK(shadowMae < 0.05);
     CHECK(aoMae < 0.03);
+
+    // A1: raycasts from the camera
+    const auto rayBuf = cynsdf_test::hostBuffer<cynsdf::vk::GpuRay>(ctx, cameraRays);
+    const auto hitBuf = cynsdf_test::hostBuffer<cynsdf::vk::GpuRayHit>(ctx, std::vector<cynsdf::vk::GpuRayHit>(kPx));
+    REQUIRE(host.submitAndWait([&](VkCommandBuffer cmd) {
+        recSt = vkSess.recordRaycast(cmd, rayBuf.slice(), hitBuf.slice(), kPx);
+        ctx.barrierToHost(cmd);
+    }).ok());
+    REQUIRE(recSt.ok());
+    const auto rayHits = cynsdf_test::readBack<cynsdf::vk::GpuRayHit>(hitBuf, kPx);
+
+    // Reference on the same network: tiny steps along each ray, up to the first point inside.
+    auto marchBytes = cynsdf::serializeSdfAsset(assetRes.value());
+    REQUIRE(marchBytes.ok());
+    auto marchAsset = cynsdf::deserializeSdfAsset(marchBytes.value());
+    REQUIRE(marchAsset.ok());
+    auto marchSess = cynsdf::CpuSdfSession::create(std::move(marchAsset.value()));
+    REQUIRE(marchSess.ok());
+    constexpr float kMarchStep = 0.002f, kMarchEnd = 4.0f;
+    std::vector<float> marched(kPx, -1.0f);
+    cynnl::parallelFor(kPx, [&](uint32_t begin, uint32_t end, uint32_t) {
+        for (uint32_t i = begin; i < end; ++i) {
+            const cynsdf::Vec3 rd = cynsdf::normalize({cameraRays[i].directionX, cameraRays[i].directionY, cameraRays[i].directionZ});
+            for (float t = 0.0f; t < kMarchEnd && marched[i] < 0.0f; t += kMarchStep) {
+                if (marchSess.value().evalDistance(camPos + rd * t, true, cynnl::CpuPrecisionMode::Fp16Emulated) <= 0.0f) {
+                    marched[i] = t;
+                }
+            }
+        }
+    }, 16u);
+
+    uint32_t otherOutcome = 0u, missed = 0u, elsewhere = 0u, hitCount = 0u;
+    double offSurface = 0.0, normalDot = 0.0;
+    for (uint32_t i = 0; i < kPx; ++i) {
+        const bool exactHit = gNorm[i].w != 0.0f;
+        otherOutcome += (rayHits[i].hit != 0u) != exactHit ? 1u : 0u;
+        missed += (rayHits[i].hit != 0u) != (marched[i] >= 0.0f) ? 1u : 0u;
+        if (rayHits[i].hit != 0u && marched[i] >= 0.0f) {
+            elsewhere += std::fabs(rayHits[i].distance - marched[i]) > 0.01f ? 1u : 0u;
+        }
+        if (exactHit && rayHits[i].hit != 0u) {
+            const cynsdf::Vec3 p{rayHits[i].positionX, rayHits[i].positionY, rayHits[i].positionZ};
+            const cynsdf::Vec3 n{rayHits[i].normalX, rayHits[i].normalY, rayHits[i].normalZ};
+            ++hitCount;
+            offSurface += std::fabs(cynsdf::evalAnalyticSdf(cynsdf::AnalyticSceneType::CaveOverhangScene, p));
+            normalDot += cynsdf::dot(n, cpuNorm[i]);
+        }
+    }
+    REQUIRE(hitCount > 200u);
+    offSurface /= hitCount;
+    normalDot /= hitCount;
+    std::printf("  [Raycast] %u rays; vs fine march: missed=%u elsewhere=%u; vs exact scene: otherOutcome=%u offSurface=%.5f normalDot=%.4f\n",
+                kPx, missed, elsewhere, otherOutcome, offSurface, normalDot);
+    CHECK(missed < kPx / 200u);       // the finest details
+    CHECK(elsewhere < validPx / 100u);
+    CHECK(otherOutcome < kPx / 100u); // silhouettes
+    CHECK(offSurface < 0.01);         // surface error of the network
+    CHECK(normalDot > 0.9);
 
     // Multi-instance smooth CSG GPU (BDA) vs CPU parity
     if (vkSess.deviceAddressEnabled()) {

@@ -47,6 +47,24 @@ struct ShadowAoSample {
     float ao = 1.0f;         // [0 = fully occluded, 1 = fully unoccluded]
 };
 
+struct SdfRay {
+    Vec3 origin{};
+    Vec3 direction{0.0f, 0.0f, 1.0f}; // any length: distances are in world units
+    float maxDistance = 1e6f;
+};
+
+struct SdfRayHit {
+    Vec3 position{};
+    float distance = 0.0f;           // from the origin along the ray; the ray's maxDistance on a miss
+    Vec3 normal{0.0f, 1.0f, 0.0f};
+    uint32_t hit = 0u;               // 1 if the surface was reached
+};
+
+struct RaycastParams {
+    uint32_t maxSteps = 192u;        // a ray that runs out of steps (grazing a surface) is a miss
+    uint32_t useCoarseEarlyOut = 1u; // crosses empty space with CoarseGrid3D
+};
+
 // ---------------------------------------------------------------------------
 // CpuSdfSession: Engine-agnostic CPU runtime (zero Vulkan)
 // ---------------------------------------------------------------------------
@@ -85,6 +103,18 @@ public:
                                      bool resolveElastic = true,
                                      bool useCoarseEarlyOut = true,
                                      cynnl::CpuPrecisionMode mode = cynnl::CpuPrecisionMode::Fp32) const;
+
+    // First point where a ray enters the solid, with its normal. A ray starting inside hits at
+    // distance 0. Solids thinner than 1/1000 of the domain can be missed.
+    [[nodiscard]] SdfRayHit raycast(const SdfRay& ray,
+                                    const RaycastParams& params = {},
+                                    cynnl::CpuPrecisionMode mode = cynnl::CpuPrecisionMode::Fp32) const;
+
+    // Batched raycasts, parallelized via cynnl::parallelFor.
+    Status raycastBatch(std::span<const SdfRay> rays,
+                        std::span<SdfRayHit> outHits,
+                        const RaycastParams& params = {},
+                        cynnl::CpuPrecisionMode mode = cynnl::CpuPrecisionMode::Fp32) const;
 
     // Cone-traced soft shadow factor in [0, 1] without hardware RT cores.
     [[nodiscard]] float traceSoftShadow(Vec3 worldPos, Vec3 surfaceNormal,

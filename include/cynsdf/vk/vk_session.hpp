@@ -119,6 +119,16 @@ public:
                               uint32_t pixelCount,
                               const ShadowAoParams& params);
 
+    // 3b. Raycasts: first point where each ray enters the solid, with its normal (same rules as
+    //     CpuSdfSession::raycast).
+    //     raysBuf : StructuredBuffer<GpuRay> [rayCount]
+    //     hitsBuf : RWStructuredBuffer<GpuRayHit> [rayCount]
+    Status recordRaycast(VkCommandBuffer cmd,
+                         cynnl::vk::BufferSlice raysBuf,
+                         cynnl::vk::BufferSlice hitsBuf,
+                         uint32_t rayCount,
+                         const RaycastParams& params = {});
+
     // 4. Multi-instance smooth CSG evaluation (requires BDA enabled on sessions).
     //    assetsDescBuf  : StructuredBuffer<GpuSdfAssetDesc> [assetCount]
     //    instancesBuf   : StructuredBuffer<GpuCsgInstance>  [instanceCount]

@@ -7,6 +7,7 @@
 1. **Massive GPU Particle Collisions** — Evaluate `100,000` to `1,000,000+` particles directly against complex 3D geometry in a single `d = sdf(p)` inference (plus 4-point tetrahedral normals only on contact), accelerated by an $O(1)$ FP16 `CoarseGrid3D` early-out structure without any triangle BVH.
 2. **Cone-Traced Soft Shadows & Long-Range SDF Ambient Occlusion (Zero Hardware RT Cores)** — Compute soft penumbra shadows (`8–16` sphere/cone-tracing steps) and long-range 3D AO (`4–6` samples along the surface normal) from a standard G-Buffer (`WorldPos`, `WorldNormal`) on Raster / ARM64 / Desktop GPUs.
 3. **Compact Implicit Geometry & Smooth Multi-Instance CSG** — `15×–88×` smaller than dense `256³` FP16 grids (`124×–706×` smaller than `512³` FP16 grids), with smooth CSG operators (`cynsdfSmin`, `cynsdfSmax`, `cynsdfOpSubtract`, `cynsdfOpIntersect`) and rigid per-instance `worldToLocal` transforms evaluated directly via Vulkan BDA (`CynnlInlineAddresses`).
+4. **Raycasts** — First point where a ray enters the solid, with its normal (shots, picking, cameras): `CpuSdfSession::raycast` / `raycastBatch`, `VkSdfSession::recordRaycast`, and `cynsdfRaycast` in your own shaders. Solids thinner than 1/1000 of the domain can be missed.
 
 ---
 
@@ -96,6 +97,7 @@ import cynsdf; // compile with -profile spirv_1_6 -fvk-use-scalar-layout -fvk-us
 
 float d = cynsdfEvalDistance(domain, nnDesc, net, coarseGrid, worldPos, true);
 float3 n = cynsdfEvalNormalTetra(domain, nnDesc, net, worldPos, 0.0);
+CynsdfRayHit hit = cynsdfRaycast(domain, nnDesc, net, coarseGrid, ray, raycastParams);
 float shadow = cynsdfTraceSoftShadow(domain, nnDesc, net, coarseGrid, worldPos, n, shadowParams);
 float ao = cynsdfEvalAo(domain, nnDesc, net, coarseGrid, worldPos, n, shadowParams);
 

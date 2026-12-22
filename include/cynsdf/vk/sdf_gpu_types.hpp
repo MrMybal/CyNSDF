@@ -69,6 +69,22 @@ struct GpuCollisionResult {
 };
 static_assert(sizeof(GpuCollisionResult) == 32, "GpuCollisionResult must be 32 bytes");
 
+struct GpuRay {
+    float originX = 0.0f, originY = 0.0f, originZ = 0.0f;
+    float maxDistance = 1e6f;
+    float directionX = 0.0f, directionY = 0.0f, directionZ = 1.0f; // any length
+    uint32_t pad0 = 0u;
+};
+static_assert(sizeof(GpuRay) == 32, "GpuRay must be 32 bytes");
+
+struct GpuRayHit {
+    float positionX = 0.0f, positionY = 0.0f, positionZ = 0.0f;
+    float distance = 0.0f; // the ray's maxDistance on a miss
+    float normalX = 0.0f, normalY = 1.0f, normalZ = 0.0f;
+    uint32_t hit = 0u;
+};
+static_assert(sizeof(GpuRayHit) == 32, "GpuRayHit must be 32 bytes");
+
 struct GpuShadowAoParams {
     float lightDirX = 0.57735f;
     float lightDirY = 0.57735f;
@@ -107,6 +123,10 @@ static_assert(sizeof(GpuCsgInstance) == 64, "GpuCsgInstance must be 64 bytes");
 
 [[nodiscard]] inline ParticleState fromGpuParticle(const GpuParticle& p) noexcept {
     return {{p.posX, p.posY, p.posZ}, p.radius, {p.velX, p.velY, p.velZ}, p.restitution, p.friction};
+}
+
+[[nodiscard]] inline GpuRay toGpuRay(const SdfRay& r) noexcept {
+    return {r.origin.x, r.origin.y, r.origin.z, r.maxDistance, r.direction.x, r.direction.y, r.direction.z, 0u};
 }
 
 [[nodiscard]] inline GpuCsgInstance toGpuCsgInstance(const SdfCsgInstance& inst) noexcept {
