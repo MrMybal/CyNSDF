@@ -24,7 +24,7 @@ CyNSDF trains without modifying CyNNL by packing $B$ stratified SDF points (`60%
 
 $$\mathcal{L} = \frac{1}{B}\sum_{i=0}^{B-1} w(d_i)\,\text{Huber}_\delta\!\left(\hat{d}(p_i) - d_i\right) + \frac{\lambda_{\text{eik}}}{E}\sum_{j=0}^{E-1}\left(\sqrt{\|\nabla_{\text{tetra}} \hat{d}(q_j)\|^2 + \varepsilon} - 1\right)^2$$
 
-Analytical output gradients $\partial \mathcal{L} / \partial y_s$ are fed directly into `CpuNetwork::trainStepFromOutputGrad` (CPU) and `VkNetwork::recordTrainForward` $\to$ `sdf_eikonal_loss.slang` $\to$ `VkNetwork::recordTrainBackward` (GPU), with a 2-stage LR annealing schedule and full central finite-difference gradient verification.
+Analytical output gradients $\partial \mathcal{L} / \partial y_s$ are fed directly into `CpuNetwork::trainStepFromOutputGrad` (CPU) and `VkNetwork::recordTrainForward` $\to$ `sdf_eikonal_loss.slang` $\to$ `VkNetwork::recordTrainBackward` (GPU), with the same learning rates on both (constant, or a cosine decay down to `BakeOptions::minLearningRateFactor`) and full central finite-difference gradient verification.
 
 ---
 

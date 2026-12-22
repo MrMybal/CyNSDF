@@ -4,6 +4,8 @@
 #include "cynsdf/bake/baker.hpp"
 #include "cynsdf/core/cpu_session.hpp"
 
+#include "../common/decayed_bake.hpp"
+
 #include <doctest/doctest.h>
 
 TEST_CASE("CPU baker converges on Torus with accurate surface and Eikonal property") {
@@ -49,4 +51,8 @@ TEST_CASE("CPU baker converges on Torus with accurate surface and Eikonal proper
     const float d0 = sOrig.value().evalDistance(probe, false, cynnl::CpuPrecisionMode::Fp16Emulated);
     const float d1 = sLoad.value().evalDistance(probe, false, cynnl::CpuPrecisionMode::Fp16Emulated);
     CHECK(d0 == doctest::Approx(d1).epsilon(1e-3f));
+}
+
+TEST_CASE("B5: minLearningRateFactor lowers the learning rates of a CPU bake") {
+    cynsdf_test::checkLearningRateDecay(cynsdf::BakeBackend::Cpu);
 }

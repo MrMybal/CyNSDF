@@ -4,6 +4,8 @@
 #include "cynsdf/core/analytic_sdf.hpp"
 #include "cynsdf/vk/vk_baker.hpp"
 
+#include "../common/decayed_bake.hpp"
+
 #include <cynnl/vk/headless_host.hpp>
 #include <doctest/doctest.h>
 
@@ -71,4 +73,8 @@ TEST_CASE("GPU baking of OrganicGyroid (Ultra 3x64 preset) achieves < 0.002 surf
 
     CHECK(m.surfaceMaeNorm < 0.002f);
     CHECK(m.eikonalMeanAbsErr < 0.15f);
+}
+
+TEST_CASE("B5: minLearningRateFactor lowers the learning rates of a GPU bake") {
+    cynsdf_test::checkLearningRateDecay(cynsdf::BakeBackend::Gpu);
 }

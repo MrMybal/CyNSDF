@@ -3,6 +3,8 @@
 
 #include "cynsdf/vk/vk_baker.hpp"
 
+#include "../bake/learning_rate.hpp"
+
 #include <cynnl/vk/buffer.hpp>
 #include <cynnl/vk/compute_kernel.hpp>
 #include <cynnl/vk/network.hpp>
@@ -28,6 +30,30 @@ Result<std::span<const uint32_t>> resolveBakerSpirv(const IShaderBinarySource* s
     if (!emb.empty()) return emb;
     return Status::error(StatusCode::Unsupported, "Missing CyNSDF baker SPIR-V: " + std::string(name));
 }
+
+// The host's pipeline cache, or a temporary one when it has none.
+class PipelineCacheScope {
+public:
+    explicit PipelineCacheScope(const cynnl::vk::VkContext& ctx) : ctx_(ctx), handle_(ctx.pipelineCache()) {
+        if (handle_ != VK_NULL_HANDLE) return;
+        VkPipelineCacheCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        owned_ = ctx_.table().vkCreatePipelineCache(ctx_.device(), &info, nullptr, &handle_) == VK_SUCCESS;
+        if (!owned_) handle_ = VK_NULL_HANDLE; // only slower
+    }
+    ~PipelineCacheScope() {
+        if (owned_) ctx_.table().vkDestroyPipelineCache(ctx_.device(), handle_, nullptr);
+    }
+    PipelineCacheScope(const PipelineCacheScope&) = delete;
+    PipelineCacheScope& operator=(const PipelineCacheScope&) = delete;
+
+    [[nodiscard]] VkPipelineCache handle() const noexcept { return handle_; }
+
+private:
+    cynnl::vk::VkContext ctx_;
+    VkPipelineCache handle_ = VK_NULL_HANDLE;
+    bool owned_ = false;
+};
 
 } // namespace
 
@@ -86,7 +112,6 @@ Result<SdfAsset> bakeSdfGpu(
     const uint32_t totalB = sdfB + 4u * eikB;
 
     cynnl::vk::VkNetworkCreateInfo vkNetInfo{};
-    vkNetInfo.config = netCfg;
     vkNetInfo.maxBatchSize = totalB;
     vkNetInfo.maxTrainBatchSize = totalB;
     vkNetInfo.maxInferBatchSize = totalB;
@@ -95,14 +120,10 @@ Result<SdfAsset> bakeSdfGpu(
     vkNetInfo.enableTraining = true;
     vkNetInfo.enableFusedInference = true;
 
-    auto vkNetRes = cynnl::vk::VkNetwork::create(ctx, vkNetInfo);
-    if (!vkNetRes.ok()) {
-        return vkNetRes.status();
-    }
-    cynnl::vk::VkNetwork vkNet = std::move(vkNetRes.value());
-    if (auto st = vkNet.uploadFromCpu(queue, cmdPool, cpuNet); !st.ok()) {
-        return st;
-    }
+    // The networks of the successive learning rates use the same pipelines: compiled once.
+    const PipelineCacheScope pipelineCache(ctx);
+    vkNetInfo.pipelineCache = pipelineCache.handle();
+    cynnl::vk::VkNetwork vkNet;
 
     // 4. Create GPU kernels (batch packer + Eikonal split loss)
     cynnl::vk::DescriptorArenaDesc arenaDesc{};
@@ -184,8 +205,7 @@ Result<SdfAsset> bakeSdfGpu(
         if (!subSt.ok()) return subSt;
     }
 
-    // 6. Two-stage GPU training loop (Stage 1: main LR, Stage 2: 0.18x fine-tune LR)
-    //    Batches 64 steps per submission (zero CPU stall per step).
+    // 6. GPU training loop, several steps per submission (zero CPU stall per step)
     const uint32_t totalTasks = sdfB + eikB;
     const uint64_t taskGroups = (static_cast<uint64_t>(totalTasks) + 63ull) / 64ull;
     const cynnl::vk::BufferSlice packBufs[4] = {
@@ -267,48 +287,29 @@ Result<SdfAsset> bakeSdfGpu(
         return Status::success();
     };
 
-    const uint32_t stage1Steps = (options.totalSteps >= 600u)
-        ? (options.totalSteps * 7u / 10u)
-        : options.totalSteps;
-
-    if (auto st = runStage(vkNet, 0u, stage1Steps); !st.ok()) {
-        return st;
+    const auto stages = detail::learningRateStages(options.totalSteps, options.minLearningRateFactor);
+    for (size_t i = 0; i < stages.size(); ++i) {
+        if (i > 0u) { // next learning rates: same training, in a new network
+            if (auto st = vkNet.downloadToCpu(queue, cmdPool, cpuNet); !st.ok()) {
+                return st;
+            }
+            vkNet = {};
+        }
+        vkNetInfo.config = detail::withLearningRate(netCfg, stages[i].factor);
+        auto vkNetRes = cynnl::vk::VkNetwork::create(ctx, vkNetInfo);
+        if (!vkNetRes.ok()) {
+            return vkNetRes.status();
+        }
+        vkNet = std::move(vkNetRes.value());
+        if (auto st = vkNet.uploadFromCpu(queue, cmdPool, cpuNet); !st.ok()) {
+            return st;
+        }
+        if (auto st = runStage(vkNet, stages[i].firstStep, stages[i].endStep); !st.ok()) {
+            return st;
+        }
     }
-
-    // Download Stage 1 weights back to cpuNet
     if (auto st = vkNet.downloadToCpu(queue, cmdPool, cpuNet); !st.ok()) {
         return st;
-    }
-
-    // Stage 2: low-LR fine-tuning pass to settle sharply onto the surface zero level-set
-    if (stage1Steps < options.totalSteps) {
-        cynnl::NetworkConfig fineCfg = netCfg;
-        fineCfg.optimizer.learningRate = options.learningRate * 0.18f;
-        fineCfg.optimizer.encodingLearningRate = options.encodingLearningRate * 0.18f;
-        fineCfg.ema.decay = 0.985f;
-
-        cynnl::vk::VkNetworkCreateInfo fineInfo = vkNetInfo;
-        fineInfo.config = fineCfg;
-
-        auto fineNetRes = cynnl::vk::VkNetwork::create(ctx, fineInfo);
-        if (!fineNetRes.ok()) return fineNetRes.status();
-        cynnl::vk::VkNetwork fineNet = std::move(fineNetRes.value());
-
-        // Start fine-tuning from Stage 1's smooth EMA weights
-        if (cpuNet.config().ema.enabled) {
-            cpuNet.mlpMasterParams() = cpuNet.mlpEmaParams();
-            cpuNet.encMasterParams() = cpuNet.encEmaParams();
-            cpuNet.syncDerivedWeights();
-        }
-        if (auto st = fineNet.uploadFromCpu(queue, cmdPool, cpuNet); !st.ok()) {
-            return st;
-        }
-        if (auto st = runStage(fineNet, stage1Steps, options.totalSteps); !st.ok()) {
-            return st;
-        }
-        if (auto st = fineNet.downloadToCpu(queue, cmdPool, cpuNet); !st.ok()) {
-            return st;
-        }
     }
 
     // 7. Fold final EMA weights into master for compact serialization
@@ -344,7 +345,7 @@ Result<SdfAsset> bakeSdfGpu(
                     asset.metrics.surfaceMaeNorm, asset.metrics.eikonalMeanAbsErr,
                     asset.metrics.normalMeanAngleDeg);
         if (ts.ok()) {
-            std::printf(" | stg1: applied=%llu skipped=%u ls=%.1f",
+            std::printf(" | applied=%llu skipped=%u ls=%.1f",
                         static_cast<unsigned long long>(ts.value().mlpStep),
                         ts.value().skippedSteps, ts.value().lossScale);
         }

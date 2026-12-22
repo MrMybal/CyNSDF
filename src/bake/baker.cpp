@@ -4,6 +4,8 @@
 #include "cynsdf/bake/baker.hpp"
 #include "cynsdf/core/cpu_session.hpp"
 
+#include "learning_rate.hpp"
+
 #if CYNSDF_HAS_VULKAN_BAKER
 #include "cynsdf/vk/vk_baker.hpp"
 #endif
@@ -21,14 +23,6 @@ namespace cynsdf {
 namespace {
 
 constexpr float kTwoPi = 6.28318530717958647692f;
-
-// Cosine learning rate schedule from 1.0 down to minFactor.
-float cosineSchedule(uint32_t step, uint32_t totalSteps, float minFactor) noexcept {
-    if (totalSteps <= 1u) return 1.0f;
-    const float t = static_cast<float>(step) / static_cast<float>(totalSteps - 1u);
-    const float c = 0.5f * (1.0f + std::cos(3.14159265358979323846f * std::clamp(t, 0.0f, 1.0f)));
-    return minFactor + (1.0f - minFactor) * c;
-}
 
 } // namespace
 
@@ -338,7 +332,30 @@ Result<SdfAsset> bakeSdfCpu(
 
     cynnl::Rng rng(options.seed ^ 0x517CC1B727220A95ull);
 
+    // Continues the training of `net` in a network with other learning rates
+    float currentFactor = 1.0f;
+    auto changeLearningRate = [&](float factor) -> Status {
+        if (factor == currentFactor) {
+            return Status::success();
+        }
+        auto next = cynnl::CpuNetwork::create(detail::withLearningRate(netCfg, factor));
+        if (!next.ok()) {
+            return next.status();
+        }
+        detail::moveTraining(net, next.value());
+        net = std::move(next.value());
+        currentFactor = factor;
+        return Status::success();
+    };
+    const auto stages = detail::learningRateStages(options.totalSteps, options.minLearningRateFactor);
+    size_t nextStage = 0u;
+
     for (uint32_t step = 0; step < options.totalSteps; ++step) {
+        if (nextStage < stages.size() && step == stages[nextStage].firstStep) {
+            if (auto st = changeLearningRate(stages[nextStage++].factor); !st.ok()) {
+                return st;
+            }
+        }
         // Sample random mini-batch from stratified pool
         for (uint32_t i = 0; i < sdfB; ++i) {
             const uint32_t idx = rng.nextU32() % ds.count;
@@ -373,10 +390,6 @@ Result<SdfAsset> bakeSdfCpu(
         const auto lossRes = computeSdfEikonalLossAndGrad(
             preds, batchSdfTgt, sdfB, eikB, options.lossParams, dLdOut);
 
-        // Cosine-decayed effective learning rate applied via gradScale (equivalent for Adam direction,
-        // or smooth LR scaling on gradients — note Adam normalizes step scale, so we scale gradScale gently
-        // only when needed, keeping 1.0f for clean Adam convergence).
-        (void)cosineSchedule(step, options.totalSteps, options.minLearningRateFactor);
         auto stepRes = net.trainStepFromOutputGrad(packedInputs, dLdOut, totalB, 0u, 1.0f, lossRes.totalLoss);
         if (!stepRes.ok() && stepRes.status().code != StatusCode::OutOfRange) {
             return stepRes.status();
@@ -387,6 +400,10 @@ Result<SdfAsset> bakeSdfCpu(
                         step + 1u, options.totalSteps, lossRes.totalLoss,
                         lossRes.sdfLoss, lossRes.eikonalLoss, lossRes.meanAbsEikonalErr);
         }
+    }
+
+    if (auto st = changeLearningRate(1.0f); !st.ok()) { // the asset keeps the rates of the options
+        return st;
     }
 
     // Fold EMA weights into master so compact serialization (without WEMA/EEMA) preserves EMA quality.

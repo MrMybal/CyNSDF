@@ -31,7 +31,10 @@ struct BakeOptions {
     uint32_t eikonalBatchSize = 512u; // 4 * eikonalBatchSize tetrahedral points appended per step
     float learningRate = 8.0e-3f;
     float encodingLearningRate = 1.5e-2f;
-    float minLearningRateFactor = 0.05f; // cosine decay floor
+    // Below 1, both rates follow a cosine from their full value down to this fraction of it. Constant
+    // by default: the baked weights are already an average over the last steps, and none of the decays
+    // tried gave a better surface or volume error.
+    float minLearningRateFactor = 1.0f;
     bool enableEma = true;
 
     // Stratified dataset pool sizes (60% near-surface |d|<0.02, 30% mid-band |d|<0.15, 10% uniform)
