@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <utility>
 
 namespace {
@@ -428,4 +429,28 @@ TEST_CASE("O1: the sign by winding number is the one of the full sum, much faste
     const double query = std::chrono::duration<double, std::micro>(t2 - t1).count() / static_cast<double>(points.size());
     MESSAGE("full winding sum " << fullSum << " us, signed distance " << query << " us");
     CHECK(query < 0.5 * fullSum); // about 10 times less in practice
+}
+
+TEST_CASE("B4: a mesh with wrong indices or vertices is refused") {
+    const auto cube = cynsdf::makeUnitCubeMesh();
+    REQUIRE(cynsdf::MeshSdfEvaluator::create(cube).ok());
+
+    for (const uint32_t bad : {static_cast<uint32_t>(cube.vertices.size()), 1000000u, ~0u}) {
+        CAPTURE(bad);
+        auto mesh = cube;
+        mesh.indices[17] = bad;
+        const auto res = cynsdf::MeshSdfEvaluator::create(mesh);
+        REQUIRE_FALSE(res.ok());
+        CHECK(res.status().code == cynsdf::StatusCode::OutOfRange); // as in the .obj loader
+    }
+    for (const float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        auto mesh = cube;
+        mesh.vertices[3].y = bad;
+        const auto res = cynsdf::MeshSdfEvaluator::create(mesh);
+        REQUIRE_FALSE(res.ok());
+        CHECK(res.status().code == cynsdf::StatusCode::InvalidArgument);
+    }
+    auto cut = cube;
+    cut.indices.pop_back(); // last triangle incomplete
+    REQUIRE_FALSE(cynsdf::MeshSdfEvaluator::create(cut).ok());
 }

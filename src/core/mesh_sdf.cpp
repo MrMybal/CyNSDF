@@ -433,6 +433,19 @@ Result<MeshSdfEvaluator> MeshSdfEvaluator::create(TriangleMesh mesh, MeshSignMod
     if (mesh.empty()) {
         return Status::error(StatusCode::InvalidArgument, "MeshSdfEvaluator: empty mesh");
     }
+    if (mesh.indices.size() % 3u != 0u) {
+        return Status::error(StatusCode::InvalidArgument, "MeshSdfEvaluator: index count is not a multiple of 3");
+    }
+    for (const uint32_t i : mesh.indices) {
+        if (i >= mesh.vertices.size()) {
+            return Status::error(StatusCode::OutOfRange, "MeshSdfEvaluator: vertex index out of range");
+        }
+    }
+    for (const Vec3& v : mesh.vertices) {
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
+            return Status::error(StatusCode::InvalidArgument, "MeshSdfEvaluator: non-finite vertex");
+        }
+    }
 
     MeshSdfEvaluator eval;
     eval.mesh_ = std::move(mesh);
