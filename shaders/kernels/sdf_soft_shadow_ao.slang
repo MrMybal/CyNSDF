@@ -85,18 +85,8 @@ void main(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID) {
         float d = 0.0;
         bool skippedNeural = false;
         if (useCoarse) {
-            float dc = cynsdfSampleCoarseGridWorld(dom, gCoarseGrid, p);
-            if (isShadow) {
-                if (dc > coarseMargin * 1.5) {
-                    d = dc - coarseMargin;
-                    skippedNeural = true;
-                }
-            } else {
-                if (abs(dc) > bandWorld) {
-                    d = dc;
-                    skippedNeural = true;
-                }
-            }
+            d = cynsdfSampleCoarseGridWorld(dom, gCoarseGrid, p);
+            skippedNeural = isShadow ? (d > coarseMargin * 1.5) : (abs(d) > bandWorld);
         }
         if (!skippedNeural) {
             d = cynsdfEvalDistance(dom, nnDesc, net, gCoarseGrid, p, false);
@@ -108,7 +98,8 @@ void main(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID) {
                 shadowDone = true;
             } else {
                 shadow = min(shadow, clamp(pc.shadowPenumbraK * d / t, 0.0, 1.0));
-                t += max(d, 0.005);
+                // Only the step is reduced by the margin of the grid: the penumbra needs the distance itself.
+                t += max(skippedNeural ? d - coarseMargin : d, 0.005);
             }
         } else {
             occ += max(hAo - d, 0.0) * aoWeight;

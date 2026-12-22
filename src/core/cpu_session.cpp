@@ -345,23 +345,15 @@ float CpuSdfSession::traceSoftShadow(
 
     for (uint32_t s = 0; s < steps && t < params.shadowMaxT; ++s) {
         const Vec3 p = ro + L * t;
-        float d = 0.0f;
-        if (useCoarse) {
-            const float dc = asset_.coarseGrid.sampleWorld(p);
-            if (dc > coarseMargin * 1.5f) {
-                d = dc - coarseMargin;
-            } else {
-                d = evalDistance(p, false, mode);
-            }
-        } else {
-            d = evalDistance(p, false, mode);
-        }
-
+        const float dc = useCoarse ? asset_.coarseGrid.sampleWorld(p) : 0.0f;
+        const bool usedCoarse = useCoarse && dc > coarseMargin * 1.5f;
+        const float d = usedCoarse ? dc : evalDistance(p, false, mode);
         if (d < 1e-4f) {
             return 0.0f;
         }
         res = std::min(res, std::clamp(params.shadowPenumbraK * d / t, 0.0f, 1.0f));
-        t += std::max(d, 0.005f);
+        // Only the step is reduced by the margin of the grid: the penumbra needs the distance itself.
+        t += std::max(usedCoarse ? d - coarseMargin : d, 0.005f);
     }
     return std::clamp(res, 0.0f, 1.0f);
 }

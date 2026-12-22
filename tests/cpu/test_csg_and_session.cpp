@@ -5,6 +5,8 @@
 #include "cynsdf/core/cpu_session.hpp"
 #include "cynsdf/core/csg.hpp"
 
+#include "../common/baked_sphere.hpp"
+
 #include <doctest/doctest.h>
 
 #include <cmath>
@@ -123,4 +125,31 @@ TEST_CASE("CpuSdfSession collisions, soft shadows, AO, and multi-instance CSG") 
     CHECK(dHollowCenter > 0.15f);
     CHECK(dHollowWall < -0.10f);
     CHECK(dHollowOut > 0.25f);
+}
+
+TEST_CASE("B3: the coarse grid does not darken soft shadows") {
+    auto assetRes = cynsdf_test::bakeSphere();
+    REQUIRE(assetRes.ok());
+    auto sessRes = cynsdf::CpuSdfSession::create(std::move(assetRes.value()));
+    REQUIRE(sessRes.ok());
+    const auto& sess = sessRes.value();
+
+    cynsdf::ShadowAoParams params{};
+    params.lightDir = {0.0f, 1.0f, 0.0f};
+    params.shadowSteps = 64u;
+
+    // Vertical rays passing beside the sphere, further and further away from it.
+    for (int i = 0; i <= 40; ++i) {
+        const float x = 0.60f + 0.01f * static_cast<float>(i);
+        CAPTURE(x);
+        const cynsdf::Vec3 p{x, -1.2f, 0.0f};
+        params.useCoarseEarlyOut = 0u;
+        const float network = sess.traceSoftShadow(p, {0.0f, 1.0f, 0.0f}, params);
+        params.useCoarseEarlyOut = 1u;
+        const float withGrid = sess.traceSoftShadow(p, {0.0f, 1.0f, 0.0f}, params);
+        CHECK(withGrid == doctest::Approx(network).epsilon(0.05));
+        if (x > 0.67f) { // closest point: 12 * (x - 0.5) / 1.2 > 1
+            CHECK(withGrid > 0.95f);
+        }
+    }
 }

@@ -461,11 +461,8 @@ public float cynsdfTraceSoftShadow<TBytes : ICynnlBytes>(
         float d = 0.0;
         bool usedCoarse = false;
         if (useCoarse) {
-            float dc = cynsdfSampleCoarseGridWorld(dom, coarseFp16, p);
-            if (dc > coarseMargin * 1.5) {
-                d = dc - coarseMargin;
-                usedCoarse = true;
-            }
+            d = cynsdfSampleCoarseGridWorld(dom, coarseFp16, p);
+            usedCoarse = d > coarseMargin * 1.5;
         }
         if (!usedCoarse) {
             d = cynsdfEvalDistance(dom, nnDesc, net, coarseFp16, p, false);
@@ -474,7 +471,8 @@ public float cynsdfTraceSoftShadow<TBytes : ICynnlBytes>(
             return 0.0;
         }
         res = min(res, clamp(params.shadowPenumbraK * d / t, 0.0, 1.0));
-        t += max(d, 0.005);
+        // Only the step is reduced by the margin of the grid: the penumbra needs the distance itself.
+        t += max(usedCoarse ? d - coarseMargin : d, 0.005);
     }
     return clamp(res, 0.0, 1.0);
 }
