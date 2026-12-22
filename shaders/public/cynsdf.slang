@@ -663,6 +663,17 @@ public CynsdfRayHit cynsdfRaycast<TBytes : ICynnlBytes>(
     return march.result;
 }
 
+// Fractions of the domain, so that results do not depend on the unit of length
+// (match core/cpu_session.cpp).
+public static const float kCynsdfShadowHit = 5e-5;     // closer than this, a shadow ray is blocked
+public static const float kCynsdfShadowMinStep = 2.5e-3;
+public static const float kCynsdfContactGap = 5e-5;    // left between a particle and the surface
+
+// Factor of the occlusion summed over the samples, in lengths: 1 for the default aoStepSize.
+public float cynsdfAoScale(CynsdfShadowAoParams params) {
+    return (params.aoStepSize > 0.0) ? 0.06 / params.aoStepSize : 0.0;
+}
+
 // ---------------------------------------------------------------------------
 // Cone-Traced Soft Shadows (8-16 steps) & Long-Range SDF AO (single-call-site)
 // ---------------------------------------------------------------------------
@@ -681,7 +692,8 @@ public float cynsdfTraceSoftShadow<TBytes : ICynnlBytes>(
     float coarseMargin = dom.coarseSafeMarginWorld;
 
     float res = 1.0;
-    float t = max(params.shadowMinT, 1e-4);
+    float hitDistance = kCynsdfShadowHit * dom.domainScale;
+    float t = max(params.shadowMinT, hitDistance);
     uint steps = max(params.shadowSteps, 1u);
 
     for (uint s = 0u; s < steps && t < params.shadowMaxT; ++s) {
@@ -695,12 +707,12 @@ public float cynsdfTraceSoftShadow<TBytes : ICynnlBytes>(
         if (!usedCoarse) {
             d = cynsdfEvalDistance(dom, nnDesc, net, coarseFp16, p, false);
         }
-        if (d < 1e-4) {
+        if (d < hitDistance) {
             return 0.0;
         }
         res = min(res, clamp(params.shadowPenumbraK * d / t, 0.0, 1.0));
         // Only the step is reduced by the margin of the grid: the penumbra needs the distance itself.
-        t += max(usedCoarse ? d - coarseMargin : d, 0.005);
+        t += max(usedCoarse ? d - coarseMargin : d, kCynsdfShadowMinStep * dom.domainScale);
     }
     return clamp(res, 0.0, 1.0);
 }
@@ -727,7 +739,7 @@ public float cynsdfEvalAo<TBytes : ICynnlBytes>(
         occ += max(h - d, 0.0) * weight;
         weight *= 0.65;
     }
-    return clamp(1.0 - params.aoIntensity * occ, 0.0, 1.0);
+    return clamp(1.0 - params.aoIntensity * cynsdfAoScale(params) * occ, 0.0, 1.0);
 }
 
 // ---------------------------------------------------------------------------

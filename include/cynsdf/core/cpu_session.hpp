@@ -29,6 +29,8 @@ struct CollisionResult {
     uint32_t penetrated = 0u;    // 1 if signedDistance < radius
 };
 
+// shadowMinT, shadowMaxT, aoStepSize and normalBias are world lengths, with defaults for an object
+// about 2 units wide: multiply them for a scene in another unit. The rest does not depend on it.
 struct ShadowAoParams {
     Vec3 lightDir{0.57735f, 0.57735f, 0.57735f}; // unit direction TOWARD the light
     float shadowPenumbraK = 12.0f;               // higher = sharper shadows, lower = softer penumbra

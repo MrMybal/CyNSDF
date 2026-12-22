@@ -59,7 +59,8 @@ void main(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID) {
     uint totalSteps = shadowSteps + aoSteps;
 
     float shadow = 1.0;
-    float t = max(pc.shadowMinT, 1e-4);
+    float hitDistance = kCynsdfShadowHit * dom.domainScale;
+    float t = max(pc.shadowMinT, hitDistance);
     bool shadowDone = false;
 
     float occ = 0.0;
@@ -93,13 +94,13 @@ void main(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID) {
         }
 
         if (isShadow) {
-            if (d < 1e-4) {
+            if (d < hitDistance) {
                 shadow = 0.0;
                 shadowDone = true;
             } else {
                 shadow = min(shadow, clamp(pc.shadowPenumbraK * d / t, 0.0, 1.0));
                 // Only the step is reduced by the margin of the grid: the penumbra needs the distance itself.
-                t += max(skippedNeural ? d - coarseMargin : d, 0.005);
+                t += max(skippedNeural ? d - coarseMargin : d, kCynsdfShadowMinStep * dom.domainScale);
             }
         } else {
             occ += max(hAo - d, 0.0) * aoWeight;
@@ -107,6 +108,6 @@ void main(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID) {
         }
     }
 
-    float ao = clamp(1.0 - pc.aoIntensity * occ, 0.0, 1.0);
+    float ao = clamp(1.0 - pc.aoIntensity * cynsdfAoScale(pc) * occ, 0.0, 1.0);
     gOutShadowAo[idx] = float2(clamp(shadow, 0.0, 1.0), ao);
 }

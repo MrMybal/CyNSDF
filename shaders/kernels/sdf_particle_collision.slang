@@ -117,7 +117,7 @@ void main(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID) {
 
         if (pc.resolveElastic != 0u) {
             float penDepth = pt.radius - dWorld;
-            float3 newPos = pos + n * (penDepth + 1e-4);
+            float3 newPos = pos + n * (penDepth + kCynsdfContactGap * dom.domainScale);
             pt.posX = newPos.x;
             pt.posY = newPos.y;
             pt.posZ = newPos.z;

@@ -7,6 +7,7 @@
 
 #include "../common/baked_sphere.hpp"
 #include "../common/csg_scene.hpp"
+#include "../common/scaled_scene.hpp"
 
 #include <doctest/doctest.h>
 
@@ -153,6 +154,27 @@ TEST_CASE("B3: the coarse grid does not darken soft shadows") {
         if (x > 0.67f) { // closest point: 12 * (x - 0.5) / 1.2 > 1
             CHECK(withGrid > 0.95f);
         }
+    }
+}
+
+TEST_CASE("B6: shadows, occlusion and collisions do not depend on the unit of length") {
+    auto run = [](float unit) {
+        auto assetRes = cynsdf_test::bakeSphere(unit);
+        REQUIRE(assetRes.ok());
+        auto sessRes = cynsdf::CpuSdfSession::create(std::move(assetRes.value()));
+        REQUIRE(sessRes.ok());
+        const auto scene = cynsdf_test::makeScaledScene(unit);
+        cynsdf_test::ScaledResults out;
+        out.shading.resize(scene.positions.size());
+        REQUIRE(sessRes.value().evaluateSoftShadowAo(scene.positions, scene.normals, out.shading, scene.shading).ok());
+        out.particles = scene.particles;
+        std::vector<cynsdf::CollisionResult> contacts(out.particles.size());
+        REQUIRE(sessRes.value().resolveParticleCollisions(out.particles, contacts).ok());
+        return out;
+    };
+    const auto reference = run(1.0f);
+    for (const float unit : cynsdf_test::kUnits) {
+        cynsdf_test::checkSameScene(reference, run(unit), unit);
     }
 }
 

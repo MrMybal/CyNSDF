@@ -13,6 +13,18 @@
 
 namespace cynsdf {
 
+namespace {
+
+// Fractions of the domain, so that results do not depend on the unit of length (match cynsdf.slang).
+constexpr float kShadowHit = 5e-5f;      // closer than this, a shadow ray is blocked
+constexpr float kShadowMinStep = 2.5e-3f;
+constexpr float kContactGap = 5e-5f;     // left between a particle and the surface
+
+// Occlusion is summed in lengths, then brought back to this step: the default aoStepSize.
+constexpr float kAoReferenceStep = 0.06f;
+
+} // namespace
+
 Result<CpuSdfSession> CpuSdfSession::create(SdfAsset asset) {
     if (!asset.valid()) {
         return Status::error(StatusCode::InvalidArgument, "CpuSdfSession::create: invalid SdfAsset");
@@ -314,7 +326,7 @@ Status CpuSdfSession::resolveParticleCollisions(
                     ParticleState& pt = particles[idx];
                     const float penDepth = pt.radius - outResults[idx].signedDistance;
                     if (penDepth > 0.0f) {
-                        pt.position = pt.position + n * (penDepth + 1e-4f);
+                        pt.position = pt.position + n * (penDepth + kContactGap * dom.scale);
                         const float vn = dot(pt.velocity, n);
                         if (vn < 0.0f) {
                             const Vec3 vNormal = n * vn;
@@ -429,7 +441,9 @@ float CpuSdfSession::traceSoftShadow(
     const float coarseMargin = useCoarse ? asset_.coarseGrid.safeEarlyOutMarginWorld() : 0.0f;
 
     float res = 1.0f;
-    float t = std::max(params.shadowMinT, 1e-4f);
+    const float hitDistance = kShadowHit * asset_.meta.domain.scale;
+    const float minStep = kShadowMinStep * asset_.meta.domain.scale;
+    float t = std::max(params.shadowMinT, hitDistance);
     const uint32_t steps = std::max(params.shadowSteps, 1u);
 
     for (uint32_t s = 0; s < steps && t < params.shadowMaxT; ++s) {
@@ -437,12 +451,12 @@ float CpuSdfSession::traceSoftShadow(
         const float dc = useCoarse ? asset_.coarseGrid.sampleWorld(p) : 0.0f;
         const bool usedCoarse = useCoarse && dc > coarseMargin * 1.5f;
         const float d = usedCoarse ? dc : evalDistance(p, false, mode);
-        if (d < 1e-4f) {
+        if (d < hitDistance) {
             return 0.0f;
         }
         res = std::min(res, std::clamp(params.shadowPenumbraK * d / t, 0.0f, 1.0f));
         // Only the step is reduced by the margin of the grid: the penumbra needs the distance itself.
-        t += std::max(usedCoarse ? d - coarseMargin : d, 0.005f);
+        t += std::max(usedCoarse ? d - coarseMargin : d, minStep);
     }
     return std::clamp(res, 0.0f, 1.0f);
 }
@@ -463,7 +477,8 @@ float CpuSdfSession::evalAmbientOcclusion(
         occ += std::max(h - d, 0.0f) * weight;
         weight *= 0.65f;
     }
-    return std::clamp(1.0f - params.aoIntensity * occ, 0.0f, 1.0f);
+    const float occScale = (params.aoStepSize > 0.0f) ? kAoReferenceStep / params.aoStepSize : 0.0f;
+    return std::clamp(1.0f - params.aoIntensity * occScale * occ, 0.0f, 1.0f);
 }
 
 Status CpuSdfSession::evaluateSoftShadowAo(

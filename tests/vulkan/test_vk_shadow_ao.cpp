@@ -4,6 +4,7 @@
 #include "cynsdf/core/cpu_session.hpp"
 
 #include "../common/baked_sphere.hpp"
+#include "../common/scaled_scene.hpp"
 #include "gpu_test_utils.hpp"
 
 #include <string>
@@ -48,6 +49,31 @@ std::vector<cynsdf::ShadowAoSample> shadowAoOnGpu(
     return cynsdf_test::readBack<cynsdf::ShadowAoSample>(outBuf, count);
 }
 
+std::vector<cynsdf::ParticleState> collideOnGpu(
+    cynnl::vk::HeadlessHost& host, cynsdf::vk::VkSdfSession& session, const std::vector<cynsdf::ParticleState>& particles)
+{
+    std::vector<cynsdf::vk::GpuParticle> gpuParticles;
+    for (const auto& particle : particles) {
+        gpuParticles.push_back(cynsdf::vk::toGpuParticle(particle));
+    }
+    const auto count = static_cast<uint32_t>(particles.size());
+    const std::vector<cynsdf::vk::GpuCollisionResult> empty(count);
+    const auto particleBuf = cynsdf_test::hostBuffer<cynsdf::vk::GpuParticle>(host.ctx(), gpuParticles);
+    const auto resultBuf = cynsdf_test::hostBuffer<cynsdf::vk::GpuCollisionResult>(host.ctx(), empty);
+
+    cynsdf::Status status = cynsdf::Status::success();
+    REQUIRE(host.submitAndWait([&](VkCommandBuffer cmd) {
+        status = session.recordResolveParticleCollisions(cmd, particleBuf.slice(), resultBuf.slice(), count);
+        host.ctx().barrierToHost(cmd);
+    }).ok());
+    REQUIRE(status.ok());
+    std::vector<cynsdf::ParticleState> out;
+    for (const auto& particle : cynsdf_test::readBack<cynsdf::vk::GpuParticle>(particleBuf, count)) {
+        out.push_back(cynsdf::vk::fromGpuParticle(particle));
+    }
+    return out;
+}
+
 } // namespace
 
 TEST_CASE("B3: the coarse grid does not darken soft shadows on the GPU") {
@@ -87,6 +113,42 @@ TEST_CASE("B3: the coarse grid does not darken soft shadows on the GPU") {
         for (size_t i = 0; i < positions.size(); ++i) {
             CAPTURE(positions[i].x);
             CHECK(withGrid[i].softShadow == doctest::Approx(network[i].softShadow).epsilon(0.05));
+        }
+    }
+}
+
+TEST_CASE("B6: shadows, occlusion and collisions do not depend on the unit of length on the GPU") {
+    auto hostRes = cynnl::vk::HeadlessHost::create({});
+    REQUIRE(hostRes.ok());
+    auto& host = *hostRes.value();
+    cynsdf::vk::SpirvLibrary publicKernels;
+    cynsdf_test::useTestKernel(publicKernels, "sdf_shadow_ao_fp16", "public_shadow_ao");
+
+    // One result per variant
+    auto run = [&](float unit) {
+        auto assetRes = cynsdf_test::bakeSphere(unit);
+        REQUIRE(assetRes.ok());
+        const auto scene = cynsdf_test::makeScaledScene(unit);
+        std::vector<cynsdf_test::ScaledResults> results;
+        for (const auto& variant : kVariants) {
+            cynsdf::vk::VkSdfSessionCreateInfo info{};
+            info.inferBackend = variant.backend;
+            info.shaderSource = variant.publicFunctions ? &publicKernels : nullptr;
+            auto session = cynsdf::vk::VkSdfSession::create(host.ctx(), host.queue(), host.commandPool(),
+                                                            assetRes.value(), info);
+            REQUIRE(session.ok());
+            results.push_back({shadowAoOnGpu(host, session.value(), scene.positions, scene.normals, scene.shading),
+                               collideOnGpu(host, session.value(), scene.particles)});
+        }
+        return results;
+    };
+    const auto reference = run(1.0f);
+    for (const float unit : cynsdf_test::kUnits) {
+        const auto scaled = run(unit);
+        for (size_t v = 0; v < scaled.size(); ++v) {
+            const std::string name = kVariants[v].name;
+            CAPTURE(name);
+            cynsdf_test::checkSameScene(reference[v], scaled[v], unit);
         }
     }
 }
