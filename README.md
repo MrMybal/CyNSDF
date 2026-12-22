@@ -101,8 +101,8 @@ CynsdfRayHit hit = cynsdfRaycast(domain, nnDesc, net, coarseGrid, ray, raycastPa
 float shadow = cynsdfTraceSoftShadow(domain, nnDesc, net, coarseGrid, worldPos, n, shadowParams);
 float ao = cynsdfEvalAo(domain, nnDesc, net, coarseGrid, worldPos, n, shadowParams);
 
-// Multi-instance smooth CSG over BDA CynsdfAssetGpuDesc[]
-float csgD = cynsdfEvalCsgDistance(gAssets, gInstances, instanceCount, worldPos, false);
+// Multi-instance smooth CSG over BDA CynsdfAssetGpuDesc[]; instances of a missing asset are skipped
+float csgD = cynsdfEvalCsgDistance(gAssets, assetCount, gInstances, instanceCount, worldPos, false);
 ```
 
 ---

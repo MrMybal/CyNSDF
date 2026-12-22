@@ -134,6 +134,9 @@ public:
     //    instancesBuf   : StructuredBuffer<GpuCsgInstance>  [instanceCount]
     //    positionsBuf   : StructuredBuffer<float4> [pointCount]
     //    outNormalDist  : RWStructuredBuffer<float4> (xyz = normal, w = signedDist)
+    //    Instances of an asset that does not exist are skipped, as in CpuSdfSession::evalCsgDistance:
+    //    index beyond assetsDescBuf (or beyond assetCount, when only its first descriptors are in
+    //    use), or descriptor filled with zeros.
     Status recordEvalCsg(VkCommandBuffer cmd,
                          cynnl::vk::BufferSlice assetsDescBuf,
                          cynnl::vk::BufferSlice instancesBuf,
@@ -142,7 +145,8 @@ public:
                          cynnl::vk::BufferSlice outNormalDistVec4Buf,
                          uint32_t pointCount,
                          bool computeNormals = true,
-                         float normalStepWorld = 0.005f);
+                         float normalStepWorld = 0.005f,
+                         uint32_t assetCount = UINT32_MAX);
 
     // Inspection & inline host-shader integration
     [[nodiscard]] bool valid() const noexcept;

@@ -17,7 +17,7 @@ get_target_property(_cynsdf_spv_dir cynsdf_vk CYNSDF_SPIRV_OUTPUT_DIR)
 set(_test_spirv_dir "${CMAKE_CURRENT_BINARY_DIR}/spirv")
 set(CYNNL_SLANG_WARNINGS_AS_ERRORS ${CYNSDF_WARNINGS_AS_ERRORS})
 set(_test_spirv_files "")
-foreach(_kernel IN ITEMS public_shadow_ao public_raycast_bda)
+foreach(_kernel IN ITEMS public_shadow_ao public_raycast_bda public_csg)
     cynnl_add_slang_shader(
         NAME ${_kernel}
         SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${_kernel}.slang"

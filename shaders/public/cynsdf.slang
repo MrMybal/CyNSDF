@@ -750,24 +750,40 @@ public float3 cynsdfTransformPoint(CynsdfCsgInstance inst, float3 pWorld) {
     return float3(dot(inst.row0, p4), dot(inst.row1, p4), dot(inst.row2, p4));
 }
 
+// Whether assets[index] can be read and used: a descriptor filled with zeros is an asset removed.
+bool cynsdfAssetExists<TAssets : ICynnlArray<CynsdfAssetGpuDesc>>(TAssets assets, uint assetCount, uint index) {
+    if (index >= assetCount) {
+        return false;
+    }
+    return assets[index].domain.domainScale > 0.0;
+}
+
+// Instances of an asset that does not exist are skipped (matches CpuSdfSession::evalCsgDistance).
 public float cynsdfEvalCsgDistance<TAssets : ICynnlArray<CynsdfAssetGpuDesc>, TInsts : ICynnlArray<CynsdfCsgInstance>>(
     TAssets assets,
+    uint assetCount,
     TInsts instances,
     uint instanceCount,
     float3 pWorld,
     bool allowCoarseEarlyOut)
 {
     float accum = 1e6;
+    bool initialized = false;
     uint i = 0u;
     while (true) {
         // Go to the next instance that matters: each thread moves at its own pace, so that threads
         // near different instances evaluate the network together.
-        while (i < instanceCount && i > 0u) {
+        while (i < instanceCount) {
             CynsdfCsgInstance next = instances[i];
-            // cynsdfEvalDistance() is never below the distance to the box (0.999999: rounding).
-            float dBox = cynsdfDistanceOutsideBounds(assets[next.assetIndex].domain, cynsdfTransformPoint(next, pWorld));
-            if (dBox <= 0.0 || !cynsdfCsgOpKeepsAccum(next.csgOp, accum, dBox * next.uniformScale * 0.999999, next.smoothness)) {
-                break;
+            if (cynsdfAssetExists(assets, assetCount, next.assetIndex)) {
+                if (!initialized) {
+                    break;
+                }
+                // cynsdfEvalDistance() is never below the distance to the box (0.999999: rounding).
+                float dBox = cynsdfDistanceOutsideBounds(assets[next.assetIndex].domain, cynsdfTransformPoint(next, pWorld));
+                if (dBox <= 0.0 || !cynsdfCsgOpKeepsAccum(next.csgOp, accum, dBox * next.uniformScale * 0.999999, next.smoothness)) {
+                    break;
+                }
             }
             ++i;
         }
@@ -780,8 +796,9 @@ public float cynsdfEvalCsgDistance<TAssets : ICynnlArray<CynsdfAssetGpuDesc>, TI
         CynnlBytesAt coarse = CynnlBytesAt(asset.domain.coarseGridAddr);
         float dLocal = cynsdfEvalDistance(asset.domain, asset.nnDesc, asset.nnAddr, coarse, pLocal, allowCoarseEarlyOut);
         float dWorld = dLocal * inst.uniformScale;
-        if (i == 0u) {
+        if (!initialized) {
             accum = dWorld;
+            initialized = true;
         } else {
             accum = cynsdfApplyCsgOp(inst.csgOp, accum, dWorld, inst.smoothness);
         }
@@ -792,6 +809,7 @@ public float cynsdfEvalCsgDistance<TAssets : ICynnlArray<CynsdfAssetGpuDesc>, TI
 
 public float3 cynsdfEvalCsgNormalTetra<TAssets : ICynnlArray<CynsdfAssetGpuDesc>, TInsts : ICynnlArray<CynsdfCsgInstance>>(
     TAssets assets,
+    uint assetCount,
     TInsts instances,
     uint instanceCount,
     float3 pWorld,
@@ -801,7 +819,7 @@ public float3 cynsdfEvalCsgNormalTetra<TAssets : ICynnlArray<CynsdfAssetGpuDesc>
     float3 g = float3(0.0, 0.0, 0.0);
     for (uint m = 0u; m < 4u; ++m) {
         float3 k = cynsdfTetraOffset(m);
-        g += k * cynsdfEvalCsgDistance(assets, instances, instanceCount, pWorld + k * h, false);
+        g += k * cynsdfEvalCsgDistance(assets, assetCount, instances, instanceCount, pWorld + k * h, false);
     }
     float len = length(g);
     return (len > 1e-12) ? (g / len) : float3(0.0, 1.0, 0.0);

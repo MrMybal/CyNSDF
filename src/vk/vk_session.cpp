@@ -646,7 +646,8 @@ Status VkSdfSession::recordEvalCsg(
     cynnl::vk::BufferSlice outNormalDistVec4Buf,
     uint32_t pointCount,
     bool computeNormals,
-    float normalStepWorld)
+    float normalStepWorld,
+    uint32_t assetCount)
 {
     if (!impl_) return Status::error(StatusCode::InvalidArgument, "VkSdfSession: uninitialized");
     if (!impl_->bdaEnabled) {
@@ -655,7 +656,7 @@ Status VkSdfSession::recordEvalCsg(
     if (pointCount == 0u || instanceCount == 0u) return Status::success();
     if (auto st = impl_->ensureKernel(impl_->csgKernel,
                                       impl_->useCoopVec ? "sdf_csg_eval_coopvec" : "sdf_csg_eval_fp16",
-                                      4u, 16u); !st.ok()) {
+                                      4u, 20u); !st.ok()) {
         return st;
     }
 
@@ -665,8 +666,9 @@ Status VkSdfSession::recordEvalCsg(
         positionsVec4Buf,
         outNormalDistVec4Buf
     };
-    struct { uint32_t pointCount, instanceCount, computeNormals; float normalStepWorld; } pc{
-        pointCount, instanceCount, computeNormals ? 1u : 0u, normalStepWorld
+    struct { uint32_t pointCount, instanceCount, computeNormals; float normalStepWorld; uint32_t assetCount; } pc{
+        pointCount, instanceCount, computeNormals ? 1u : 0u, normalStepWorld,
+        static_cast<uint32_t>(std::min<uint64_t>(assetCount, assetsDescBuf.size / sizeof(GpuSdfAssetDesc)))
     };
 
     impl_->ctx.barrierAllComputeTransfer(cmd);

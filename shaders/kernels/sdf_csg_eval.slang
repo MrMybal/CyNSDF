@@ -8,6 +8,7 @@ struct CsgPushConstants {
     uint instanceCount;
     uint computeNormals;
     float normalStepWorld;
+    uint assetCount;
 };
 
 [[vk::push_constant]] ConstantBuffer<CsgPushConstants> pc;
@@ -35,7 +36,7 @@ void main(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID) {
     // Single cynnlEvalInline call site across center + 4 tetrahedral normal vertices
     for (uint iter = 0u; iter < numIters; ++iter) {
         float3 q = (iter == 0u) ? pWorld : (pWorld + cynsdfTetraOffset(iter - 1u) * h);
-        float d = cynsdfEvalCsgDistance(gAssets, gInstances, pc.instanceCount, q, false);
+        float d = cynsdfEvalCsgDistance(gAssets, pc.assetCount, gInstances, pc.instanceCount, q, false);
         if (iter == 0u) {
             dCenter = d;
         } else {
