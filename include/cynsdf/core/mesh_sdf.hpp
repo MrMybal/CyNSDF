@@ -21,6 +21,9 @@ namespace cynsdf {
 //     meshes in O(log T), OR
 //   - Generalized solid-angle winding number (Van Oosterom & Strackee / Jacobson
 //     et al.) as an exact robust method (also handles imperfect / non-manifold meshes).
+//
+// Flat triangles (zero area up to rounding, e.g. closing a T-junction) have no normal: their
+// neighbours cover them, and the features they touch take their sign from the winding number.
 // ---------------------------------------------------------------------------
 struct TriangleMesh {
     std::vector<Vec3> vertices;
@@ -67,6 +70,8 @@ public:
     [[nodiscard]] const TriangleMesh& mesh() const noexcept { return mesh_; }
     // Triangles turned over by create() because they faced inward (0 = the mesh was fine).
     [[nodiscard]] uint32_t reorientedTriangleCount() const noexcept { return reorientedTriangles_; }
+    // Triangles without area, ignored for signs, normals and surface samples.
+    [[nodiscard]] uint32_t flatTriangleCount() const noexcept { return flatTriangles_; }
 
     // Exact signed distance at world position p (negative inside, positive outside).
     [[nodiscard]] float signedDistance(Vec3 p) const noexcept;
@@ -91,15 +96,22 @@ private:
 
     struct TriData {
         Vec3 a, b, c;
-        Vec3 faceNormal;
+        Vec3 faceNormal; // zero for a flat triangle; a zero edge / vertex normal = undefined
         Vec3 edgeNormalAB;
         Vec3 edgeNormalBC;
         Vec3 edgeNormalCA;
         uint32_t i0 = 0, i1 = 0, i2 = 0;
+        bool zeroThickness = false; // belongs to a closed part without volume (two faces back to back)
     };
 
-    void orientOutward();
-    void buildBvh();
+    // Connected parts of the mesh (triangles sharing vertices).
+    struct MeshParts {
+        std::vector<uint32_t> ofTriangle;
+        std::vector<uint8_t> zeroThickness; // per part
+    };
+
+    MeshParts orientOutward();
+    void buildBvh(const MeshParts& parts);
     uint32_t buildNode(uint32_t start, uint32_t count);
     void computePseudoNormals();
 
@@ -107,10 +119,11 @@ private:
     Aabb bounds_{};
     std::vector<TriData> tris_;
     std::vector<Vec3> vertexPseudoNormals_;
-    std::vector<uint32_t> triOrder_;
+    std::vector<uint32_t> triOrder_; // triangles of the BVH (without the flat ones their part covers)
     std::vector<BvhNode> nodes_;
     std::vector<float> triAreaCdf_;
     uint32_t reorientedTriangles_ = 0;
+    uint32_t flatTriangles_ = 0;
     bool watertightManifold_ = false;
     MeshSignMode activeSignMode_ = MeshSignMode::WindingNumber;
 };

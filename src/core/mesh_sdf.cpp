@@ -167,7 +167,37 @@ struct SignedVolume {
                                 h.z * std::fabs(areaVector.z)) / 3.0;
         return largest < -1e-6 * area * std::sqrt(dot(h, h));
     }
+
+    // Closed surface around nothing: two faces back to back.
+    [[nodiscard]] bool zeroThickness(const Aabb& box) const noexcept {
+        const double diagonal = static_cast<double>(length(box.extent()));
+        return std::sqrt(dot(areaVector, areaVector)) <= 1e-6 * area && std::fabs(volume) <= 1e-6 * area * diagonal;
+    }
 };
+
+// Unit normal, or zero for a flat triangle: one whose height is within the rounding error of its
+// own coordinates, so that its direction would be noise.
+Vec3 faceNormalOrZero(Vec3 a, Vec3 b, Vec3 c, double& outDoubleArea) noexcept {
+    const Vec3d da = toDouble(a), db = toDouble(b), dc = toDouble(c);
+    const Vec3d n = cross(db - da, dc - da);
+    const double len = std::sqrt(dot(n, n));
+    const double longestEdge = std::sqrt(std::max({dot(db - da, db - da), dot(dc - db, dc - db), dot(da - dc, da - dc)}));
+    const Vec3 m = maxVec(absVec(a), maxVec(absVec(b), absVec(c)));
+    const double rounding = 8.0 * static_cast<double>(std::numeric_limits<float>::epsilon()) *
+                            static_cast<double>(std::max(m.x, std::max(m.y, m.z)));
+    if (len <= longestEdge * rounding) {
+        outDoubleArea = 0.0;
+        return Vec3{0.0f};
+    }
+    outDoubleArea = len;
+    return {static_cast<float>(n.x / len), static_cast<float>(n.y / len), static_cast<float>(n.z / len)};
+}
+
+// Unit direction of a sum of unit normals of total weight `weight`, or zero when they cancel out.
+Vec3 directionOrZero(Vec3 sum, float weight) noexcept {
+    const float len = length(sum);
+    return (len > 1e-4f * weight) ? sum * (1.0f / len) : Vec3{0.0f};
+}
 
 uint32_t findRoot(std::vector<uint32_t>& parent, uint32_t v) noexcept {
     while (parent[v] != v) {
@@ -390,7 +420,7 @@ Result<MeshSdfEvaluator> MeshSdfEvaluator::create(TriangleMesh mesh, MeshSignMod
         return Status::error(StatusCode::InvalidArgument, "MeshSdfEvaluator: degenerate mesh bounds");
     }
 
-    eval.orientOutward();
+    const MeshParts parts = eval.orientOutward();
 
     const uint32_t triCount = eval.mesh_.triangleCount();
     eval.tris_.resize(triCount);
@@ -404,23 +434,23 @@ Result<MeshSdfEvaluator> MeshSdfEvaluator::create(TriangleMesh mesh, MeshSignMod
         const Vec3 a = eval.mesh_.vertices[i0];
         const Vec3 b = eval.mesh_.vertices[i1];
         const Vec3 c = eval.mesh_.vertices[i2];
-        const Vec3 cr = cross(b - a, c - a);
-        const float len = length(cr);
-        const Vec3 fn = (len > 1e-12f) ? (cr * (1.0f / len)) : Vec3{0.0f, 1.0f, 0.0f};
-        eval.tris_[t] = {a, b, c, fn, fn, fn, fn, i0, i1, i2};
-        totalArea += 0.5 * static_cast<double>(len);
+        double doubleArea = 0.0;
+        const Vec3 fn = faceNormalOrZero(a, b, c, doubleArea);
+        eval.tris_[t] = {a, b, c, fn, fn, fn, fn, i0, i1, i2, parts.zeroThickness[parts.ofTriangle[t]] != 0u};
+        eval.flatTriangles_ += (doubleArea == 0.0) ? 1u : 0u;
+        totalArea += 0.5 * doubleArea;
         eval.triAreaCdf_[t] = static_cast<float>(totalArea);
     }
     if (totalArea > 0.0) {
         const float invTotal = static_cast<float>(1.0 / totalArea);
+        const float last = eval.triAreaCdf_.back();
         for (float& v : eval.triAreaCdf_) {
-            v *= invTotal;
+            v = (v == last) ? 1.0f : v * invTotal; // flat triangles at the end keep an empty range
         }
-        eval.triAreaCdf_.back() = 1.0f;
     }
 
     eval.computePseudoNormals();
-    eval.buildBvh();
+    eval.buildBvh(parts);
 
     if (signMode == MeshSignMode::Auto) {
         eval.activeSignMode_ = eval.watertightManifold_ ? MeshSignMode::AngleWeightedPseudo
@@ -431,7 +461,7 @@ Result<MeshSdfEvaluator> MeshSdfEvaluator::create(TriangleMesh mesh, MeshSignMod
     return eval;
 }
 
-void MeshSdfEvaluator::orientOutward() {
+MeshSdfEvaluator::MeshParts MeshSdfEvaluator::orientOutward() {
     const uint32_t triCount = mesh_.triangleCount();
     const Vec3d origin = toDouble(bounds_.center());
 
@@ -534,15 +564,22 @@ void MeshSdfEvaluator::orientOutward() {
     for (uint32_t t = 0; t < triCount; ++t) {
         reorientedTriangles_ += parts[triPart[t]].turned ? 1u : 0u;
     }
+    MeshParts out{std::move(triPart), std::vector<uint8_t>(parts.size())};
+    for (size_t i = 0; i < parts.size(); ++i) {
+        out.zeroThickness[i] = parts[i].volume.zeroThickness(parts[i].bounds) ? 1u : 0u;
+    }
+    return out;
 }
 
 void MeshSdfEvaluator::computePseudoNormals() {
     const size_t vertCount = mesh_.vertices.size();
     vertexPseudoNormals_.assign(vertCount, Vec3{0.0f});
+    std::vector<float> vertexAngle(vertCount, 0.0f);
 
     struct EdgeAcc {
         Vec3 normalSum{0.0f};
         uint32_t count = 0;
+        bool touchesFlat = false;
         int32_t orientationBalance = 0; // +1 for (u<v), -1 for (u>v); 0 for consistent manifold pair
     };
     std::map<uint64_t, EdgeAcc> edgeMap;
@@ -551,6 +588,7 @@ void MeshSdfEvaluator::computePseudoNormals() {
         auto& acc = edgeMap[undirectedEdgeKey(u, v)];
         acc.normalSum = acc.normalSum + faceN;
         acc.count += 1u;
+        acc.touchesFlat = acc.touchesFlat || lengthSq(faceN) == 0.0f;
         acc.orientationBalance += (u < v) ? 1 : -1;
     };
 
@@ -570,13 +608,23 @@ void MeshSdfEvaluator::computePseudoNormals() {
         vertexPseudoNormals_[t.i1] = vertexPseudoNormals_[t.i1] + t.faceNormal * angB;
         vertexPseudoNormals_[t.i2] = vertexPseudoNormals_[t.i2] + t.faceNormal * angC;
 
+        vertexAngle[t.i0] += angA;
+        vertexAngle[t.i1] += angB;
+        vertexAngle[t.i2] += angC;
+
         addEdge(t.i0, t.i1, t.faceNormal);
         addEdge(t.i1, t.i2, t.faceNormal);
         addEdge(t.i2, t.i0, t.faceNormal);
     }
 
-    for (Vec3& n : vertexPseudoNormals_) {
-        n = normalize(n);
+    for (size_t i = 0; i < vertCount; ++i) {
+        vertexPseudoNormals_[i] = directionOrZero(vertexPseudoNormals_[i], vertexAngle[i]);
+    }
+    // A flat triangle hides the normal of the surface on its other side: the sums are incomplete.
+    for (const auto& t : tris_) {
+        if (lengthSq(t.faceNormal) == 0.0f) {
+            vertexPseudoNormals_[t.i0] = vertexPseudoNormals_[t.i1] = vertexPseudoNormals_[t.i2] = Vec3{0.0f};
+        }
     }
 
     watertightManifold_ = !edgeMap.empty();
@@ -587,17 +635,32 @@ void MeshSdfEvaluator::computePseudoNormals() {
         }
     }
 
+    auto edgeNormal = [&](uint32_t u, uint32_t v) {
+        const EdgeAcc& acc = edgeMap[undirectedEdgeKey(u, v)];
+        return acc.touchesFlat ? Vec3{0.0f} : directionOrZero(acc.normalSum, static_cast<float>(acc.count));
+    };
     for (auto& t : tris_) {
-        t.edgeNormalAB = normalize(edgeMap[undirectedEdgeKey(t.i0, t.i1)].normalSum);
-        t.edgeNormalBC = normalize(edgeMap[undirectedEdgeKey(t.i1, t.i2)].normalSum);
-        t.edgeNormalCA = normalize(edgeMap[undirectedEdgeKey(t.i2, t.i0)].normalSum);
+        t.edgeNormalAB = edgeNormal(t.i0, t.i1);
+        t.edgeNormalBC = edgeNormal(t.i1, t.i2);
+        t.edgeNormalCA = edgeNormal(t.i2, t.i0);
     }
 }
 
-void MeshSdfEvaluator::buildBvh() {
-    const uint32_t triCount = static_cast<uint32_t>(tris_.size());
-    triOrder_.resize(triCount);
-    std::iota(triOrder_.begin(), triOrder_.end(), 0u);
+void MeshSdfEvaluator::buildBvh(const MeshParts& parts) {
+    // A flat triangle lies on the edges of the part it belongs to: leave it out, unless the part
+    // has nothing else (a stray wire).
+    std::vector<uint8_t> partHasArea(parts.zeroThickness.size(), 0u);
+    for (size_t t = 0; t < tris_.size(); ++t) {
+        partHasArea[parts.ofTriangle[t]] |= (lengthSq(tris_[t].faceNormal) > 0.0f) ? 1u : 0u;
+    }
+    triOrder_.clear();
+    triOrder_.reserve(tris_.size());
+    for (uint32_t t = 0; t < tris_.size(); ++t) {
+        if (lengthSq(tris_[t].faceNormal) > 0.0f || partHasArea[parts.ofTriangle[t]] == 0u) {
+            triOrder_.push_back(t);
+        }
+    }
+    const uint32_t triCount = static_cast<uint32_t>(triOrder_.size());
     nodes_.clear();
     nodes_.reserve(triCount * 2u);
     buildNode(0u, triCount);
@@ -775,6 +838,9 @@ float MeshSdfEvaluator::signedDistance(Vec3 p) const noexcept {
     case TriFeature::EdgeCA:  pseudoN = t.edgeNormalCA; break;
     case TriFeature::Face:    pseudoN = t.faceNormal; break;
     }
+    if (t.zeroThickness || lengthSq(pseudoN) == 0.0f) { // undefined there (see MeshSdfEvaluator)
+        return (windingNumber(p) > 0.5f) ? -dist : dist;
+    }
     const float side = dot(p - bestClosest, pseudoN);
     return (side < 0.0f) ? -dist : dist;
 }
@@ -785,7 +851,7 @@ Vec3 MeshSdfEvaluator::sampleSurfacePoint(cynnl::Rng& rng, Vec3* outNormal) cons
         return {};
     }
     const float u = rng.nextUniform01();
-    auto it = std::lower_bound(triAreaCdf_.begin(), triAreaCdf_.end(), u);
+    auto it = std::upper_bound(triAreaCdf_.begin(), triAreaCdf_.end(), u); // skips empty ranges
     const size_t idx = (it == triAreaCdf_.end()) ? (tris_.size() - 1u)
                                                 : static_cast<size_t>(it - triAreaCdf_.begin());
     const TriData& t = tris_[idx];

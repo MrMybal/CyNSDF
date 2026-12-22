@@ -218,3 +218,103 @@ TEST_CASE("B1: only the inverted parts of a multi-part mesh are turned over, cav
         }
     }
 }
+
+TEST_CASE("B2: flat triangles closing T-junctions do not change any sign") {
+    // Triangular prism along x with a sharp (30 degree) edge on the x axis. `mid` lies on that edge:
+    // the lower face is split there, the upper face is not, and a flat triangle closes the gap.
+    const float c30 = std::cos(0.5235988f), s30 = std::sin(0.5235988f);
+    const auto makePrism = [&](float midX, cynsdf::Vec3 offset) {
+        cynsdf::TriangleMesh m;
+        m.vertices = {{-0.5f, 0, 0}, {0.5f, 0, 0}, {-0.5f, 0, 0.8f}, {0.5f, 0, 0.8f},
+                      {-0.5f, 0.8f * s30, 0.8f * c30}, {0.5f, 0.8f * s30, 0.8f * c30}, {midX, 0, 0}};
+        m.indices = {0, 6, 2, 6, 3, 2, 6, 1, 3,  // bottom (y = 0, facing -y), split at `mid`
+                     0, 1, 6,                    // flat triangle
+                     0, 4, 5, 0, 5, 1,           // slope
+                     2, 3, 5, 2, 5, 4,           // back
+                     0, 2, 4, 1, 5, 3};          // caps
+        for (cynsdf::Vec3& v : m.vertices) {
+            v = v + offset;
+        }
+        return m;
+    };
+    const auto inPrism = [&](cynsdf::Vec3 p) {
+        // back face: plane through (0, 0, 0.8) and (0, 0.8 s30, 0.8 c30)
+        const float backY = 0.8f * (1.0f - c30), backZ = 0.8f * s30;
+        return std::fabs(p.x) < 0.5f && p.y > 0.0f && p.y * c30 < p.z * s30 &&
+               p.y * backY + (p.z - 0.8f) * backZ < 0.0f;
+    };
+
+    for (const auto mode : kAllSignModes) {
+        CAPTURE(static_cast<int>(mode));
+        // On-lattice middle, then middles / offsets whose rounding leaves a sliver with a random normal
+        for (const float midX : {0.0f, 0.1f, -0.3333333f}) {
+            CAPTURE(midX);
+            for (const cynsdf::Vec3 offset : {cynsdf::Vec3{}, cynsdf::Vec3{0.1f, 0.7f, -0.3f}}) {
+                auto res = cynsdf::MeshSdfEvaluator::create(makePrism(midX, offset), mode);
+                REQUIRE(res.ok());
+                CHECK(res.value().isWatertightManifold());
+                CHECK(res.value().flatTriangleCount() == 1u);
+                CHECK(countWrongSigns(res.value(), 1.2f,
+                                      [&](cynsdf::Vec3 p) { return inPrism(p - offset); }) == 0u);
+            }
+        }
+    }
+
+    // The case of the audit: cube with a flat triangle on the edge between -Y and -Z.
+    cynsdf::TriangleMesh cube = cynsdf::makeUnitCubeMesh(0.5f);
+    cube.vertices.push_back({0.0f, -0.5f, -0.5f});
+    cube.indices[2] = 8u; // (0, 2, 1) -> (0, 2, 8) + (8, 2, 1), closed by the flat (0, 8, 1)
+    cube.indices.insert(cube.indices.end(), {8, 2, 1, 0, 8, 1});
+    for (const auto mode : kAllSignModes) {
+        CAPTURE(static_cast<int>(mode));
+        auto res = cynsdf::MeshSdfEvaluator::create(cube, mode);
+        REQUIRE(res.ok());
+        CHECK(countWrongSigns(res.value(), 1.0f, [](cynsdf::Vec3 p) { return insideBox(p, 0.5f); }) == 0u);
+        // The flat triangle is never the reported one: its neighbours cover it.
+        uint32_t tri = 0u;
+        CHECK(res.value().unsignedDistance({0.1f, -0.7f, -0.7f}, nullptr, &tri) ==
+              doctest::Approx(0.2f * std::sqrt(2.0f)));
+        CHECK(tri != 13u);
+    }
+}
+
+TEST_CASE("B2: a zero-thickness plate has no inside, a stray flat triangle still counts as geometry") {
+    // Plate: the same square seen from both sides (closed, zero volume). Edge normals cancel out.
+    cynsdf::TriangleMesh m = cynsdf::makeUnitCubeMesh(0.25f);
+    const uint32_t base = static_cast<uint32_t>(m.vertices.size());
+    m.vertices.insert(m.vertices.end(), {{0.5f, -0.2f, -0.2f}, {0.5f, 0.2f, -0.2f}, {0.5f, 0.2f, 0.2f}, {0.5f, -0.2f, 0.2f}});
+    for (const uint32_t i : {0u, 1u, 2u, 0u, 2u, 3u, 0u, 3u, 1u, 1u, 3u, 2u}) { // two different diagonals
+        m.indices.push_back(base + i);
+    }
+    CHECK(cynsdf::MeshSdfEvaluator::create(m).value().isWatertightManifold());
+    // Stray wire: one flat triangle connected to nothing.
+    m.vertices.insert(m.vertices.end(), {{-0.6f, 0, 0}, {-0.6f, 0.2f, 0}, {-0.6f, 0.4f, 0}});
+    m.indices.insert(m.indices.end(), {base + 4u, base + 5u, base + 6u});
+
+    for (const auto mode : kAllSignModes) {
+        CAPTURE(static_cast<int>(mode));
+        auto res = cynsdf::MeshSdfEvaluator::create(m, mode);
+        REQUIRE(res.ok());
+        const auto& eval = res.value();
+        CHECK(countWrongSigns(eval, 0.8f, [](cynsdf::Vec3 p) { return insideBox(p, 0.25f); }) == 0u);
+        CHECK(eval.signedDistance({0.5f, -0.4f, 0.1f}) == doctest::Approx(0.2f));  // below the plate's rim
+        CHECK(eval.signedDistance({0.5f, 0.4f, 0.1f}) == doctest::Approx(0.2f));   // above it
+        CHECK(eval.signedDistance({-0.7f, 0.2f, 0.0f}) == doctest::Approx(0.1f));  // next to the wire
+    }
+
+    // Surface samples never come from a flat triangle.
+    cynsdf::TriangleMesh flatFirst = cynsdf::makeUnitCubeMesh(0.5f);
+    flatFirst.vertices.push_back({0.0f, -0.5f, -0.5f});
+    flatFirst.indices.insert(flatFirst.indices.begin(), {0, 8, 1});
+    flatFirst.indices.insert(flatFirst.indices.end(), {0, 1, 8});
+    auto res = cynsdf::MeshSdfEvaluator::create(std::move(flatFirst));
+    REQUIRE(res.ok());
+    cynnl::Rng rng(7ull);
+    float shortest = 1.0f;
+    for (uint32_t i = 0; i < 20000u; ++i) {
+        cynsdf::Vec3 n{};
+        (void)res.value().sampleSurfacePoint(rng, &n);
+        shortest = std::min(shortest, cynsdf::length(n));
+    }
+    CHECK(shortest == doctest::Approx(1.0f));
+}
