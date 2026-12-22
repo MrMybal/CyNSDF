@@ -5,6 +5,7 @@
 
 #include <doctest/doctest.h>
 
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <utility>
@@ -27,6 +28,16 @@ void appendMesh(cynsdf::TriangleMesh& dst, const cynsdf::TriangleMesh& src, cyns
 cynsdf::TriangleMesh invertedCopy(const cynsdf::TriangleMesh& src) {
     cynsdf::TriangleMesh m;
     appendMesh(m, src, {}, true);
+    return m;
+}
+
+// Same triangles, each one with its own three vertices (STL files, flat-shaded exports).
+cynsdf::TriangleMesh unweldedCopy(const cynsdf::TriangleMesh& src) {
+    cynsdf::TriangleMesh m;
+    for (const uint32_t i : src.indices) {
+        m.indices.push_back(static_cast<uint32_t>(m.vertices.size()));
+        m.vertices.push_back(src.vertices[i]);
+    }
     return m;
 }
 
@@ -317,4 +328,104 @@ TEST_CASE("B2: a zero-thickness plate has no inside, a stray flat triangle still
         shortest = std::min(shortest, cynsdf::length(n));
     }
     CHECK(shortest == doctest::Approx(1.0f));
+}
+
+TEST_CASE("O1: a mesh with unshared vertices is recognised as closed and gives the same field") {
+    for (const auto& shared : {cynsdf::makeIcosphereMesh(0.5f, 3u), cynsdf::makeTorusMesh(), cynsdf::makeUnitCubeMesh()}) {
+        const auto reference = cynsdf::MeshSdfEvaluator::create(shared).value();
+        for (const bool inverted : {false, true}) {
+            CAPTURE(inverted);
+            const auto split = unweldedCopy(inverted ? invertedCopy(shared) : shared);
+            const auto eval = cynsdf::MeshSdfEvaluator::create(split).value();
+            CHECK(eval.isWatertightManifold());
+            CHECK(eval.activeSignMode() == cynsdf::MeshSignMode::AngleWeightedPseudo);
+            CHECK(eval.reorientedTriangleCount() == (inverted ? shared.triangleCount() : 0u));
+            CHECK(eval.mesh().vertices.size() == split.vertices.size()); // the caller's mesh is kept as it is
+
+            cynnl::Rng rng(97ull);
+            uint32_t different = 0u;
+            for (int i = 0; i < 20000; ++i) {
+                const cynsdf::Vec3 p{rng.nextUniform(-1.0f, 1.0f), rng.nextUniform(-1.0f, 1.0f), rng.nextUniform(-1.0f, 1.0f)};
+                different += std::fabs(eval.signedDistance(p) - reference.signedDistance(p)) > 1e-6f ? 1u : 0u;
+            }
+            CHECK(different == 0u);
+        }
+    }
+
+    // 0 and -0 are the same position.
+    auto cube = unweldedCopy(cynsdf::makeUnitCubeMesh(0.5f));
+    for (size_t i = 0; i < cube.vertices.size(); ++i) {
+        cube.vertices[i] = cube.vertices[i] + cynsdf::Vec3{0.5f};
+        if (i % 2u == 0u && cube.vertices[i].x == 0.0f) cube.vertices[i].x = -0.0f;
+    }
+    CHECK(cynsdf::MeshSdfEvaluator::create(cube).value().isWatertightManifold());
+
+    // Two cubes touching along an edge or a face stay two parts: only the inverted one is turned over.
+    // (Unshared vertices and a common face: nothing tells which cube owns each of the two copies of
+    // that face, so an inverted cube cannot be recognised there.)
+    for (const float shift : {0.25f, 0.0f}) {
+        for (const bool inverted : {false, true}) {
+            CAPTURE(shift);
+            CAPTURE(inverted);
+            cynsdf::TriangleMesh cubes;
+            appendMesh(cubes, cynsdf::makeUnitCubeMesh(0.25f), {-0.25f, -shift, 0.0f}, false);
+            appendMesh(cubes, cynsdf::makeUnitCubeMesh(0.25f), {0.25f, shift, 0.0f}, inverted);
+            auto inCubes = [shift](cynsdf::Vec3 p) {
+                return insideBox(p + cynsdf::Vec3{0.25f, shift, 0.0f}, 0.25f) ||
+                       insideBox(p - cynsdf::Vec3{0.25f, shift, 0.0f}, 0.25f);
+            };
+            const auto indexed = cynsdf::MeshSdfEvaluator::create(cubes).value();
+            CHECK(indexed.reorientedTriangleCount() == (inverted ? 12u : 0u));
+            CHECK(countWrongSigns(indexed, 0.8f, inCubes) == 0u);
+            if (!inverted || shift > 0.0f) {
+                const auto split = cynsdf::MeshSdfEvaluator::create(unweldedCopy(cubes)).value();
+                CHECK(split.reorientedTriangleCount() == (inverted ? 12u : 0u));
+                CHECK(countWrongSigns(split, 0.8f, inCubes) == 0u);
+            }
+        }
+    }
+}
+
+TEST_CASE("O1: the sign by winding number is the one of the full sum, much faster") {
+    // A sphere with a hole, plus an open sheet crossing it: every winding number between 0 and 2 occurs.
+    auto mesh = cynsdf::makeIcosphereMesh(0.5f, 4u);
+    std::vector<uint32_t> kept;
+    for (size_t i = 0; i < mesh.indices.size(); i += 3u) {
+        if (mesh.vertices[mesh.indices[i]].y < 0.3f) {
+            kept.insert(kept.end(), mesh.indices.begin() + static_cast<std::ptrdiff_t>(i),
+                        mesh.indices.begin() + static_cast<std::ptrdiff_t>(i + 3u));
+        }
+    }
+    mesh.indices = kept;
+    const uint32_t base = static_cast<uint32_t>(mesh.vertices.size());
+    for (const cynsdf::Vec3 v : {cynsdf::Vec3{-0.7f, -0.7f, 0.1f}, cynsdf::Vec3{0.7f, -0.7f, 0.1f},
+                                 cynsdf::Vec3{0.7f, 0.7f, 0.1f}, cynsdf::Vec3{-0.7f, 0.7f, 0.1f}}) {
+        mesh.vertices.push_back(v);
+    }
+    for (const uint32_t i : {0u, 1u, 2u, 0u, 2u, 3u}) {
+        mesh.indices.push_back(base + i);
+    }
+    const auto eval = cynsdf::MeshSdfEvaluator::create(mesh).value();
+    REQUIRE(eval.activeSignMode() == cynsdf::MeshSignMode::WindingNumber);
+
+    cynnl::Rng rng(11ull);
+    std::vector<cynsdf::Vec3> points(20000u);
+    for (auto& p : points) {
+        p = {rng.nextUniform(-0.8f, 0.8f), rng.nextUniform(-0.8f, 0.8f), rng.nextUniform(-0.8f, 0.8f)};
+    }
+    using Clock = std::chrono::steady_clock;
+    std::vector<uint8_t> inside(points.size()), exact(points.size());
+    const auto t0 = Clock::now();
+    for (size_t i = 0; i < points.size(); ++i) exact[i] = eval.windingNumber(points[i]) > 0.5f ? 1u : 0u;
+    const auto t1 = Clock::now();
+    for (size_t i = 0; i < points.size(); ++i) inside[i] = eval.signedDistance(points[i]) < 0.0f ? 1u : 0u;
+    const auto t2 = Clock::now();
+
+    uint32_t different = 0u;
+    for (size_t i = 0; i < points.size(); ++i) different += inside[i] != exact[i] ? 1u : 0u;
+    CHECK(different == 0u);
+    const double fullSum = std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(points.size());
+    const double query = std::chrono::duration<double, std::micro>(t2 - t1).count() / static_cast<double>(points.size());
+    MESSAGE("full winding sum " << fullSum << " us, signed distance " << query << " us");
+    CHECK(query < 0.5 * fullSum); // about 10 times less in practice
 }

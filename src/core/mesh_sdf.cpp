@@ -207,6 +207,27 @@ uint32_t findRoot(std::vector<uint32_t>& parent, uint32_t v) noexcept {
     return v;
 }
 
+// For every vertex, the first one at the same position (0 and -0 are the same).
+std::vector<uint32_t> weldVertices(const std::vector<Vec3>& vertices) {
+    std::vector<uint32_t> order(vertices.size());
+    std::iota(order.begin(), order.end(), 0u);
+    std::sort(order.begin(), order.end(), [&](uint32_t l, uint32_t r) {
+        const Vec3 a = vertices[l], b = vertices[r];
+        if (a.x != b.x) return a.x < b.x;
+        if (a.y != b.y) return a.y < b.y;
+        if (a.z != b.z) return a.z < b.z;
+        return l < r;
+    });
+    std::vector<uint32_t> welded(vertices.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+        const Vec3 v = vertices[order[i]];
+        const uint32_t previous = (i > 0u) ? welded[order[i - 1u]] : order[i];
+        const Vec3 u = vertices[previous];
+        welded[order[i]] = (u.x == v.x && u.y == v.y && u.z == v.z) ? previous : order[i];
+    }
+    return welded;
+}
+
 } // namespace
 
 Aabb TriangleMesh::computeBounds() const noexcept {
@@ -420,7 +441,8 @@ Result<MeshSdfEvaluator> MeshSdfEvaluator::create(TriangleMesh mesh, MeshSignMod
         return Status::error(StatusCode::InvalidArgument, "MeshSdfEvaluator: degenerate mesh bounds");
     }
 
-    const MeshParts parts = eval.orientOutward();
+    const std::vector<uint32_t> welded = weldVertices(eval.mesh_.vertices);
+    const MeshParts parts = eval.orientOutward(welded);
 
     const uint32_t triCount = eval.mesh_.triangleCount();
     eval.tris_.resize(triCount);
@@ -436,7 +458,8 @@ Result<MeshSdfEvaluator> MeshSdfEvaluator::create(TriangleMesh mesh, MeshSignMod
         const Vec3 c = eval.mesh_.vertices[i2];
         double doubleArea = 0.0;
         const Vec3 fn = faceNormalOrZero(a, b, c, doubleArea);
-        eval.tris_[t] = {a, b, c, fn, fn, fn, fn, i0, i1, i2, parts.zeroThickness[parts.ofTriangle[t]] != 0u};
+        eval.tris_[t] = {a, b, c, fn, fn, fn, fn, welded[i0], welded[i1], welded[i2],
+                         parts.zeroThickness[parts.ofTriangle[t]] != 0u};
         eval.flatTriangles_ += (doubleArea == 0.0) ? 1u : 0u;
         totalArea += 0.5 * doubleArea;
         eval.triAreaCdf_[t] = static_cast<float>(totalArea);
@@ -461,23 +484,51 @@ Result<MeshSdfEvaluator> MeshSdfEvaluator::create(TriangleMesh mesh, MeshSignMod
     return eval;
 }
 
-MeshSdfEvaluator::MeshParts MeshSdfEvaluator::orientOutward() {
+MeshSdfEvaluator::MeshParts MeshSdfEvaluator::orientOutward(const std::vector<uint32_t>& welded) {
     const uint32_t triCount = mesh_.triangleCount();
     const Vec3d origin = toDouble(bounds_.center());
 
-    // 1. Connected parts of the mesh (triangles sharing vertices)
+    // 1. Connected parts of the mesh. Triangles with separate copies of their vertices are connected
+    //    through the edges only two of them use: objects that merely touch each other stay apart.
     std::vector<uint32_t> parent(mesh_.vertices.size());
     std::iota(parent.begin(), parent.end(), 0u);
+    auto connect = [&](uint32_t u, uint32_t v) { parent[findRoot(parent, v)] = findRoot(parent, u); };
+    struct EdgeUse {
+        uint64_t key;
+        uint32_t vertex; // start of the edge in the triangle
+        bool forward;    // from the lower to the higher welded vertex
+    };
+    std::vector<EdgeUse> edges;
+    edges.reserve(mesh_.indices.size());
     for (uint32_t t = 0; t < triCount; ++t) {
-        const uint32_t root = findRoot(parent, mesh_.indices[3u * t]);
-        parent[findRoot(parent, mesh_.indices[3u * t + 1u])] = root;
-        parent[findRoot(parent, mesh_.indices[3u * t + 2u])] = root;
+        for (uint32_t k = 0; k < 3u; ++k) {
+            const uint32_t i = mesh_.indices[3u * t + k];
+            const uint32_t next = mesh_.indices[3u * t + (k + 1u) % 3u];
+            connect(i, next);
+            if (welded[i] != welded[next]) {
+                edges.push_back({undirectedEdgeKey(welded[i], welded[next]), i, welded[i] < welded[next]});
+            }
+        }
+    }
+    std::sort(edges.begin(), edges.end(), [](const EdgeUse& l, const EdgeUse& r) {
+        return (l.key != r.key) ? l.key < r.key : l.vertex < r.vertex;
+    });
+    std::vector<uint32_t> openVertices; // on an edge that does not join two triangles facing the same way
+    for (size_t first = 0, last = 0; first < edges.size(); first = last) {
+        while (last < edges.size() && edges[last].key == edges[first].key) ++last;
+        if (last - first == 2u) {
+            connect(edges[first].vertex, edges[first + 1u].vertex);
+        }
+        if (last - first != 2u || edges[first].forward == edges[first + 1u].forward) {
+            for (size_t e = first; e < last; ++e) openVertices.push_back(edges[e].vertex);
+        }
     }
 
     struct Part {
         SignedVolume volume;
         Aabb bounds{};
         Vec3 extremeVertex{}; // largest x
+        bool closed = true;   // adds nothing to the winding number outside its bounds
         bool turned = false;
     };
     std::vector<Part> parts;
@@ -489,7 +540,7 @@ MeshSdfEvaluator::MeshParts MeshSdfEvaluator::orientOutward() {
         const Vec3 first = mesh_.vertices[mesh_.indices[3u * t]];
         if (part == ~0u) {
             part = static_cast<uint32_t>(parts.size());
-            parts.push_back({{}, {first, first}, first, false});
+            parts.push_back({{}, {first, first}, first});
         }
         triPart[t] = part;
         Part& p = parts[part];
@@ -505,6 +556,9 @@ MeshSdfEvaluator::MeshParts MeshSdfEvaluator::orientOutward() {
     }
     for (const Part& p : parts) {
         total.add(p.volume);
+    }
+    for (const uint32_t v : openVertices) {
+        parts[partOfRoot[findRoot(parent, v)]].closed = false;
     }
 
     auto turnOver = [&](auto&& isTurned) {
@@ -522,10 +576,15 @@ MeshSdfEvaluator::MeshParts MeshSdfEvaluator::orientOutward() {
             }
         }
     };
+    std::vector<uint8_t> counts(parts.size());
     auto winding = [&](Vec3 p, uint32_t onlyPart) {
+        for (uint32_t i = 0; i < parts.size(); ++i) {
+            counts[i] = (onlyPart == ~0u || onlyPart == i) &&
+                        !(parts[i].closed && parts[i].bounds.distanceOutside(p) > 0.0f) ? 1u : 0u;
+        }
         double omega = 0.0;
         for (uint32_t t = 0; t < triCount; ++t) {
-            if (onlyPart == ~0u || triPart[t] == onlyPart) {
+            if (counts[triPart[t]] != 0u) {
                 omega += triangleSolidAngle(p, mesh_.vertices[mesh_.indices[3u * t]],
                                             mesh_.vertices[mesh_.indices[3u * t + 1u]],
                                             mesh_.vertices[mesh_.indices[3u * t + 2u]]);
@@ -592,7 +651,13 @@ void MeshSdfEvaluator::computePseudoNormals() {
         acc.orientationBalance += (u < v) ? 1 : -1;
     };
 
+    // Two corners at the same place: only a segment, which leaves its neighbours joined as they are.
+    auto collapsed = [](const TriData& t) { return t.i0 == t.i1 || t.i1 == t.i2 || t.i2 == t.i0; };
+
     for (const auto& t : tris_) {
+        if (collapsed(t)) {
+            continue;
+        }
         const Vec3 ab = normalize(t.b - t.a);
         const Vec3 ac = normalize(t.c - t.a);
         const Vec3 ba = -ab;
@@ -622,7 +687,7 @@ void MeshSdfEvaluator::computePseudoNormals() {
     }
     // A flat triangle hides the normal of the surface on its other side: the sums are incomplete.
     for (const auto& t : tris_) {
-        if (lengthSq(t.faceNormal) == 0.0f) {
+        if (lengthSq(t.faceNormal) == 0.0f && !collapsed(t)) {
             vertexPseudoNormals_[t.i0] = vertexPseudoNormals_[t.i1] = vertexPseudoNormals_[t.i2] = Vec3{0.0f};
         }
     }
@@ -636,7 +701,9 @@ void MeshSdfEvaluator::computePseudoNormals() {
     }
 
     auto edgeNormal = [&](uint32_t u, uint32_t v) {
-        const EdgeAcc& acc = edgeMap[undirectedEdgeKey(u, v)];
+        const auto it = edgeMap.find(undirectedEdgeKey(u, v));
+        if (it == edgeMap.end()) return Vec3{0.0f};
+        const EdgeAcc& acc = it->second;
         return acc.touchesFlat ? Vec3{0.0f} : directionOrZero(acc.normalSum, static_cast<float>(acc.count));
     };
     for (auto& t : tris_) {
@@ -645,6 +712,27 @@ void MeshSdfEvaluator::computePseudoNormals() {
         t.edgeNormalCA = edgeNormal(t.i2, t.i0);
     }
 }
+
+struct MeshSdfEvaluator::AreaMoments {
+    double area = 0.0;
+    Vec3d centroid{};
+    Vec3d areaVector{};
+    double second = 0.0; // integral of the squared distance to the centroid
+
+    void add(const AreaMoments& o) noexcept {
+        const double sum = area + o.area;
+        if (sum <= 0.0) {
+            centroid = o.centroid;
+            return;
+        }
+        const Vec3d apart = o.centroid - centroid;
+        const double w = o.area / sum;
+        second += o.second + area * w * dot(apart, apart);
+        centroid = {centroid.x + w * apart.x, centroid.y + w * apart.y, centroid.z + w * apart.z};
+        areaVector = {areaVector.x + o.areaVector.x, areaVector.y + o.areaVector.y, areaVector.z + o.areaVector.z};
+        area = sum;
+    }
+};
 
 void MeshSdfEvaluator::buildBvh(const MeshParts& parts) {
     // A flat triangle lies on the edges of the part it belongs to: leave it out, unless the part
@@ -663,12 +751,30 @@ void MeshSdfEvaluator::buildBvh(const MeshParts& parts) {
     const uint32_t triCount = static_cast<uint32_t>(triOrder_.size());
     nodes_.clear();
     nodes_.reserve(triCount * 2u);
-    buildNode(0u, triCount);
+    farFields_.clear();
+    farFields_.reserve(triCount * 2u);
+    AreaMoments moments;
+    buildNode(0u, triCount, moments);
 }
 
-uint32_t MeshSdfEvaluator::buildNode(uint32_t start, uint32_t count) {
+uint32_t MeshSdfEvaluator::buildNode(uint32_t start, uint32_t count, AreaMoments& outMoments) {
     const uint32_t nodeIdx = static_cast<uint32_t>(nodes_.size());
     nodes_.push_back({});
+    farFields_.push_back({});
+    outMoments = {};
+    auto storeFarField = [&]() {
+        FarField& far = farFields_[nodeIdx];
+        far.centroid = {static_cast<float>(outMoments.centroid.x), static_cast<float>(outMoments.centroid.y),
+                        static_cast<float>(outMoments.centroid.z)};
+        far.areaVector = {static_cast<float>(outMoments.areaVector.x), static_cast<float>(outMoments.areaVector.y),
+                          static_cast<float>(outMoments.areaVector.z)};
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& t = tris_[triOrder_[start + i]];
+            far.radius = std::max(far.radius, std::max(length(t.a - far.centroid),
+                                                       std::max(length(t.b - far.centroid), length(t.c - far.centroid))));
+        }
+        far.moment = static_cast<float>(std::sqrt(outMoments.area * outMoments.second)); // Cauchy-Schwarz
+    };
 
     Aabb box{tris_[triOrder_[start]].a, tris_[triOrder_[start]].a};
     Aabb centroidBox{
@@ -689,6 +795,19 @@ uint32_t MeshSdfEvaluator::buildNode(uint32_t start, uint32_t count) {
     if (count <= kLeafSize) {
         nodes_[nodeIdx].leftOrFirst = start;
         nodes_[nodeIdx].count = count;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& t = tris_[triOrder_[start + i]];
+            const Vec3d a = toDouble(t.a), b = toDouble(t.b), c = toDouble(t.c);
+            const Vec3d n = cross(b - a, c - a);
+            AreaMoments m;
+            m.area = 0.5 * std::sqrt(dot(n, n));
+            m.areaVector = {0.5 * n.x, 0.5 * n.y, 0.5 * n.z};
+            m.centroid = {(a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0, (a.z + b.z + c.z) / 3.0};
+            m.second = m.area / 12.0 * (dot(a - m.centroid, a - m.centroid) + dot(b - m.centroid, b - m.centroid) +
+                                        dot(c - m.centroid, c - m.centroid));
+            outMoments.add(m);
+        }
+        storeFarField();
         return nodeIdx;
     }
 
@@ -707,8 +826,11 @@ uint32_t MeshSdfEvaluator::buildNode(uint32_t start, uint32_t count) {
                          return cl < cr;
                      });
 
-    const uint32_t leftIdx = buildNode(start, mid - start);
-    const uint32_t rightIdx = buildNode(mid, start + count - mid);
+    AreaMoments right;
+    const uint32_t leftIdx = buildNode(start, mid - start, outMoments);
+    const uint32_t rightIdx = buildNode(mid, start + count - mid, right);
+    outMoments.add(right);
+    storeFarField();
     nodes_[nodeIdx].leftOrFirst = leftIdx;
     nodes_[nodeIdx].rightChild = rightIdx;
     nodes_[nodeIdx].count = 0u;
@@ -774,6 +896,49 @@ float MeshSdfEvaluator::windingNumber(Vec3 p) const noexcept {
     return static_cast<float>(sumOmega / (4.0 * static_cast<double>(kPi)));
 }
 
+bool MeshSdfEvaluator::insideByWinding(Vec3 p) const noexcept {
+    // A group of triangles at distance D adds dot(areaVector, centroid - p) / D^3. Over the group,
+    // the exact integrand moves away from it by at most 2 * |x - centroid| / nearest^3, which bounds
+    // the error of every group. When the sum of the bounds leaves a doubt: finer groups, then all
+    // the triangles.
+    constexpr double kFourPi = 4.0 * static_cast<double>(kPi);
+    for (const double tolerance : {8e-3, 8e-4}) {
+        double sum = 0.0;
+        double error = 1e-4; // rounding
+        uint32_t stack[64];
+        uint32_t sp = 0u;
+        stack[sp++] = 0u;
+        while (sp > 0u) {
+            const uint32_t nodeIdx = stack[--sp];
+            const BvhNode& node = nodes_[nodeIdx];
+            const FarField& far = farFields_[nodeIdx];
+            const Vec3 toCentroid = far.centroid - p;
+            const double distSq = static_cast<double>(lengthSq(toCentroid));
+            const double dist = std::sqrt(distSq);
+            const double nearest = std::max(dist - static_cast<double>(far.radius),
+                                            std::sqrt(static_cast<double>(pointToAabbDistSq(p, node.bounds))));
+            const double bound = 2.0 * static_cast<double>(far.moment);
+            const double scale = kFourPi * nearest * nearest * nearest;
+            if (nearest > 0.0 && bound <= tolerance * scale) {
+                sum += static_cast<double>(dot(far.areaVector, toCentroid)) / (kFourPi * distSq * dist);
+                error += bound / scale;
+            } else if (node.count > 0u) {
+                for (uint32_t i = 0; i < node.count; ++i) {
+                    const TriData& t = tris_[triOrder_[node.leftOrFirst + i]];
+                    sum += triangleSolidAngle(p, t.a, t.b, t.c) / kFourPi;
+                }
+            } else {
+                stack[sp++] = node.leftOrFirst;
+                stack[sp++] = node.rightChild;
+            }
+        }
+        if (std::fabs(sum - 0.5) > error) {
+            return sum > 0.5;
+        }
+    }
+    return windingNumber(p) > 0.5f;
+}
+
 float MeshSdfEvaluator::signedDistance(Vec3 p) const noexcept {
     if (nodes_.empty()) {
         return 0.0f;
@@ -824,7 +989,7 @@ float MeshSdfEvaluator::signedDistance(Vec3 p) const noexcept {
 
     const float dist = std::sqrt(bestDistSq);
     if (activeSignMode_ == MeshSignMode::WindingNumber) {
-        return (windingNumber(p) > 0.5f) ? -dist : dist;
+        return insideByWinding(p) ? -dist : dist;
     }
 
     const TriData& t = tris_[bestTri];
@@ -839,7 +1004,7 @@ float MeshSdfEvaluator::signedDistance(Vec3 p) const noexcept {
     case TriFeature::Face:    pseudoN = t.faceNormal; break;
     }
     if (t.zeroThickness || lengthSq(pseudoN) == 0.0f) { // undefined there (see MeshSdfEvaluator)
-        return (windingNumber(p) > 0.5f) ? -dist : dist;
+        return insideByWinding(p) ? -dist : dist;
     }
     const float side = dot(p - bestClosest, pseudoN);
     return (side < 0.0f) ? -dist : dist;

@@ -21,6 +21,10 @@ namespace cynsdf {
 //     meshes in O(log T), OR
 //   - Generalized solid-angle winding number (Van Oosterom & Strackee / Jacobson
 //     et al.) as an exact robust method (also handles imperfect / non-manifold meshes).
+//     Far triangles are grouped along the hierarchy, with an error bound: the sign is the one of
+//     the full sum.
+//
+// Vertices at exactly the same position count as one, whatever their indices.
 //
 // Flat triangles (zero area up to rounding, e.g. closing a T-junction) have no normal: their
 // neighbours cover them, and the features they touch take their sign from the winding number.
@@ -81,6 +85,7 @@ public:
                                          uint32_t* outTriIndex = nullptr) const noexcept;
 
     // Generalized solid-angle winding number (1.0 inside, 0.0 outside for watertight meshes).
+    // Full sum over the triangles, O(T): signedDistance() only needs its sign and is much faster.
     [[nodiscard]] float windingNumber(Vec3 p) const noexcept;
 
     // Sample uniform random points directly on the mesh surface (weighted by triangle area).
@@ -94,26 +99,36 @@ private:
         uint32_t count = 0;       // 0 = internal node, >0 = leaf triangle count
     };
 
+    // The triangles of a BVH node, seen from far away: what they add to a winding number.
+    struct FarField {
+        Vec3 centroid{};   // area-weighted
+        Vec3 areaVector{}; // sum of area * normal
+        float radius = 0.0f; // of the triangles around the centroid
+        float moment = 0.0f; // bound of the integral of the distance to the centroid over the area
+    };
+    struct AreaMoments;
+
     struct TriData {
         Vec3 a, b, c;
         Vec3 faceNormal; // zero for a flat triangle; a zero edge / vertex normal = undefined
         Vec3 edgeNormalAB;
         Vec3 edgeNormalBC;
         Vec3 edgeNormalCA;
-        uint32_t i0 = 0, i1 = 0, i2 = 0;
+        uint32_t i0 = 0, i1 = 0, i2 = 0; // welded vertices
         bool zeroThickness = false; // belongs to a closed part without volume (two faces back to back)
     };
 
-    // Connected parts of the mesh (triangles sharing vertices).
+    // Connected parts of the mesh: triangles sharing vertices, or a border between them alone.
     struct MeshParts {
         std::vector<uint32_t> ofTriangle;
         std::vector<uint8_t> zeroThickness; // per part
     };
 
-    MeshParts orientOutward();
+    MeshParts orientOutward(const std::vector<uint32_t>& welded);
     void buildBvh(const MeshParts& parts);
-    uint32_t buildNode(uint32_t start, uint32_t count);
+    uint32_t buildNode(uint32_t start, uint32_t count, AreaMoments& outMoments);
     void computePseudoNormals();
+    [[nodiscard]] bool insideByWinding(Vec3 p) const noexcept; // windingNumber(p) > 0.5
 
     TriangleMesh mesh_;
     Aabb bounds_{};
@@ -121,6 +136,7 @@ private:
     std::vector<Vec3> vertexPseudoNormals_;
     std::vector<uint32_t> triOrder_; // triangles of the BVH (without the flat ones their part covers)
     std::vector<BvhNode> nodes_;
+    std::vector<FarField> farFields_; // one per node
     std::vector<float> triAreaCdf_;
     uint32_t reorientedTriangles_ = 0;
     uint32_t flatTriangles_ = 0;
