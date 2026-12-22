@@ -6,9 +6,11 @@
 #include "cynsdf/core/csg.hpp"
 
 #include "../common/baked_sphere.hpp"
+#include "../common/csg_scene.hpp"
 
 #include <doctest/doctest.h>
 
+#include <chrono>
 #include <cmath>
 #include <vector>
 
@@ -152,4 +154,39 @@ TEST_CASE("B3: the coarse grid does not darken soft shadows") {
             CHECK(withGrid > 0.95f);
         }
     }
+}
+
+TEST_CASE("O2: instances too far away to matter are skipped without changing the CSG result") {
+    auto assetRes = cynsdf_test::bakeSphere();
+    REQUIRE(assetRes.ok());
+    auto sessRes = cynsdf::CpuSdfSession::create(std::move(assetRes.value()));
+    REQUIRE(sessRes.ok());
+    const cynsdf::CpuSdfSession* sessions[1] = {&sessRes.value()};
+
+    const auto instances = cynsdf_test::scatteredInstances(64u, 8.0f);
+    const auto points = cynsdf_test::scatteredPoints(4000u, 10.0f, instances);
+
+    using Clock = std::chrono::steady_clock;
+    std::vector<float> all(points.size()), actual(points.size());
+    const auto t0 = Clock::now();
+    for (size_t i = 0; i < points.size(); ++i) {
+        all[i] = cynsdf_test::csgOfAllInstances(sessRes.value(), instances, points[i]);
+    }
+    const auto t1 = Clock::now();
+    for (size_t i = 0; i < points.size(); ++i) {
+        actual[i] = cynsdf::CpuSdfSession::evalCsgDistance(sessions, instances, points[i]);
+    }
+    const auto t2 = Clock::now();
+
+    uint32_t different = 0u, inside = 0u;
+    for (size_t i = 0; i < points.size(); ++i) {
+        different += actual[i] != all[i] ? 1u : 0u; // the same bits
+        inside += all[i] < 0.0f ? 1u : 0u;
+    }
+    CHECK(different == 0u);
+    CHECK(inside > 100u);
+    const double everyInstance = std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(points.size());
+    const double query = std::chrono::duration<double, std::micro>(t2 - t1).count() / static_cast<double>(points.size());
+    MESSAGE("every instance " << everyInstance << " us, evalCsgDistance " << query << " us");
+    CHECK(query < 0.5 * everyInstance);
 }

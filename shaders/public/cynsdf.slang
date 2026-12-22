@@ -158,6 +158,17 @@ public float cynsdfApplyCsgOp(uint op, float accumDist, float instDist, float k)
     }
 }
 
+// True when an instance at least `lowestInstDist` away leaves the accumulated distance as it is: its
+// distance does not have to be evaluated (matches csgOpKeepsAccum in core/csg.hpp).
+public bool cynsdfCsgOpKeepsAccum(uint op, float accumDist, float lowestInstDist, float smoothness) {
+    float k = max(smoothness, 0.0);
+    if (op == CYNSDF_CSG_UNION)           return lowestInstDist >= accumDist;
+    if (op == CYNSDF_CSG_SMOOTH_UNION)    return lowestInstDist >= accumDist + k;
+    if (op == CYNSDF_CSG_SUBTRACT)        return lowestInstDist >= -accumDist;
+    if (op == CYNSDF_CSG_SMOOTH_SUBTRACT) return lowestInstDist >= k - accumDist;
+    return false; // intersections: the farthest instance decides
+}
+
 // ---------------------------------------------------------------------------
 // Domain & CoarseGrid3D FP16 Trilinear Helpers
 // ---------------------------------------------------------------------------
@@ -518,7 +529,22 @@ public float cynsdfEvalCsgDistance<TAssets : ICynnlArray<CynsdfAssetGpuDesc>, TI
     bool allowCoarseEarlyOut)
 {
     float accum = 1e6;
-    for (uint i = 0u; i < instanceCount; ++i) {
+    uint i = 0u;
+    while (true) {
+        // Go to the next instance that matters: each thread moves at its own pace, so that threads
+        // near different instances evaluate the network together.
+        while (i < instanceCount && i > 0u) {
+            CynsdfCsgInstance next = instances[i];
+            // cynsdfEvalDistance() is never below the distance to the box (0.999999: rounding).
+            float dBox = cynsdfDistanceOutsideBounds(assets[next.assetIndex].domain, cynsdfTransformPoint(next, pWorld));
+            if (dBox <= 0.0 || !cynsdfCsgOpKeepsAccum(next.csgOp, accum, dBox * next.uniformScale * 0.999999, next.smoothness)) {
+                break;
+            }
+            ++i;
+        }
+        if (i >= instanceCount) {
+            break;
+        }
         CynsdfCsgInstance inst = instances[i];
         CynsdfAssetGpuDesc asset = assets[inst.assetIndex];
         float3 pLocal = cynsdfTransformPoint(inst, pWorld);
@@ -530,6 +556,7 @@ public float cynsdfEvalCsgDistance<TAssets : ICynnlArray<CynsdfAssetGpuDesc>, TI
         } else {
             accum = cynsdfApplyCsgOp(inst.csgOp, accum, dWorld, inst.smoothness);
         }
+        ++i;
     }
     return accum;
 }

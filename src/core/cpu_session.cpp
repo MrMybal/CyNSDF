@@ -422,6 +422,15 @@ float CpuSdfSession::evalCsgDistance(
             continue;
         }
         const Vec3 pLocal = inst.transform.transformPointToLocal(worldPos);
+        if (initialized) {
+            // evalDistance() is never below the distance to the box (kBelow: rounding).
+            constexpr float kBelow = 1.0f - 1e-6f;
+            const float dBox = sessions[inst.assetIndex]->domain().bounds.distanceOutside(pLocal);
+            if (dBox > 0.0f && csgOpKeepsAccum(inst.op, accum, dBox * inst.transform.uniformScale * kBelow,
+                                               inst.smoothness)) {
+                continue;
+            }
+        }
         const float dLocal = sessions[inst.assetIndex]->evalDistance(pLocal, allowCoarseEarlyOut, mode);
         const float dWorld = dLocal * inst.transform.uniformScale;
         if (!initialized) {

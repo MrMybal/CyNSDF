@@ -58,6 +58,20 @@ enum class CsgOp : uint32_t {
     return std::min(accumDist, instDist);
 }
 
+// True when an instance at least `lowestInstDist` away leaves the accumulated distance as it is, to
+// the last bit: its distance does not have to be evaluated.
+[[nodiscard]] inline bool csgOpKeepsAccum(CsgOp op, float accumDist, float lowestInstDist, float smoothness) noexcept {
+    switch (op) {
+    case CsgOp::Union:          return lowestInstDist >= accumDist;
+    case CsgOp::SmoothUnion:    return lowestInstDist >= accumDist + std::max(smoothness, 0.0f);
+    case CsgOp::Subtract:       return lowestInstDist >= -accumDist;
+    case CsgOp::SmoothSubtract: return lowestInstDist >= std::max(smoothness, 0.0f) - accumDist;
+    case CsgOp::Intersect:
+    case CsgOp::SmoothIntersect: return false; // the farthest instance decides
+    }
+    return false;
+}
+
 // Multi-instance CSG scene entry combining one or more neural SDF assets.
 struct SdfCsgInstance {
     uint32_t assetIndex = 0u;
