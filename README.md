@@ -1,6 +1,8 @@
 # CyNSDF — Cy Neural Signed Distance Field
 
-**CyNSDF** is a standalone, engine-agnostic, MIT-licensed real-time **3D Neural Signed Distance Field** library built on [**CyNNL 0.4.0**](../CyNNL), written in **100% C++20 + Slang + Vulkan 1.3/1.4** (zero Python, zero PyTorch, zero CUDA), with an offline C++20 baker (**CPU & GPU**) and headless CPU-only CI support.
+[Source version 0.1.0](CMakeLists.txt) · [GitHub](https://github.com/MrMybal/CyNSDF) · [License](LICENSE)
+
+**CyNSDF** is a standalone, engine-agnostic, MIT-licensed real-time **3D Neural Signed Distance Field** library built on [**CyNNL 0.4.0**](https://github.com/MrMybal/CyNNL), written in **100% C++20 + Slang + Vulkan 1.3/1.4** (zero Python, zero PyTorch, zero CUDA), with an offline C++20 baker (**CPU & GPU**) and headless CPU-only CI support.
 
 ## Key Capabilities
 
