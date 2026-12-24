@@ -9,6 +9,7 @@ Le [projet CMake](CMakeLists.txt) déclare la version **0.1.0**. Ces notes décr
 - Les rayons renvoient le premier point d’entrée dans un solide et sa normale. Les sessions CPU et Vulkan traitent les requêtes par lots.
 - La préparation rejette les indices invalides et les sommets non finis. Elle corrige les parties retournées et tient compte des triangles dégénérés lors du calcul du signe.
 - Les collisions, les ombres et l’occlusion tiennent compte de l’échelle de la scène. La grille grossière ne fonce plus les ombres douces.
+- Une particule dont le centre est au fond d’un solide en sort en un passage de collision, sur CPU et sur GPU. Elle allait d’une face à l’autre et pouvait rester dedans. Les contacts ordinaires sont résolus comme avant.
 - Les opérations entre solides peuvent ignorer les instances éloignées. Le GPU ignore les instances dont la ressource manque.
 
 ## Limites d’intégration

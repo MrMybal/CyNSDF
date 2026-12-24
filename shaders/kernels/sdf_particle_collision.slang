@@ -70,7 +70,8 @@ void main(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID) {
         }
     }
 
-    // 2. Single cynnlEvalInline call site: iter 0 evaluates distance, iters 1..4 run only if penetrating!
+    // 2. Single cynnlEvalInline call site: phase 0 evaluates the distance, phases 1..4 the normal, only
+    // if penetrating! A centre inside the solid starts again at phase 0 where it was moved to.
     CynnlInlineEvalDesc nnDesc = gNnDesc[0];
     CynnlInlineBuffers net;
     net.encodingSlices = gEncSlices;
@@ -82,45 +83,71 @@ void main(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID) {
     net.coopWeights = gCoopWeights;
     net.coopBiases = gCoopBiases;
 
-    float3 clamped = clamp(pos, cynsdfBoundsMin(dom), cynsdfBoundsMax(dom));
-    float3 pNorm = (clamped - cynsdfDomainOrigin(dom)) * dom.invDomainScale;
     float h = dom.eikonalStepNorm;
     float lo = clamp(h, 1e-6, 0.49);
-    float3 c = clamp(pNorm, float3(lo, lo, lo), float3(1.0 - lo, 1.0 - lo, 1.0 - lo));
 
+    float3 at = pos;
+    float3 pNorm = (clamp(at, cynsdfBoundsMin(dom), cynsdfBoundsMax(dom)) - cynsdfDomainOrigin(dom)) * dom.invDomainScale;
     float dWorld = 0.0;
     float3 grad = float3(0.0, 0.0, 0.0);
+    float3 n = float3(0.0, 1.0, 0.0);
+    uint step = 0u;
+    uint phase = 0u;
     res.usedNeural = 1u;
 
-    for (uint iter = 0u; iter < 5u; ++iter) {
-        float3 qNorm = (iter == 0u) ? pNorm : (c + cynsdfTetraOffset(iter - 1u) * h);
+    while (step < kCynsdfContactMaxSteps) {
+        float3 c = clamp(pNorm, float3(lo, lo, lo), float3(1.0 - lo, 1.0 - lo, 1.0 - lo));
+        float3 qNorm = (phase == 0u) ? pNorm : (c + cynsdfTetraOffset(phase - 1u) * h);
         float y = cynsdfEvalNeuralNorm(nnDesc, net, qNorm);
-        if (iter == 0u) {
+        if (phase == 0u) {
             float dClamped = y * dom.domainScale;
             dWorld = (dBox > 0.0) ? sqrt(dBox * dBox + max(dClamped, 0.0) * max(dClamped, 0.0)) : dClamped;
-            res.signedDistance = dWorld;
-            if (dWorld >= pt.radius) {
-                break; // Not penetrating -> skip tetrahedral normal completely!
+            if (step == 0u) {
+                res.signedDistance = dWorld;
+                if (dWorld >= pt.radius) {
+                    break; // Not penetrating -> skip tetrahedral normal completely!
+                }
+                res.penetrated = 1u;
+            } else if (dWorld >= 0.0) {
+                break; // The centre is out: the rest is an ordinary contact, for the next pass.
             }
-            res.penetrated = 1u;
-        } else {
-            grad += cynsdfTetraOffset(iter - 1u) * y;
+            grad = float3(0.0, 0.0, 0.0);
+            phase = 1u;
+            continue;
         }
+        grad += cynsdfTetraOffset(phase - 1u) * y;
+        if (phase < 4u) {
+            phase += 1u;
+            continue;
+        }
+
+        float len = length(grad);
+        float3 fresh = (len > 1e-12) ? (grad / len) : float3(0.0, 1.0, 0.0);
+        if (step < kCynsdfContactFreeSteps || dot(fresh, n) >= 0.0) {
+            n = fresh;
+        }
+        if (pc.resolveElastic == 0u) {
+            break;
+        }
+        at = at + n * ((pt.radius - dWorld) + kCynsdfContactGap * dom.domainScale);
+        if (res.signedDistance >= 0.0) {
+            break;
+        }
+        dBox = cynsdfDistanceOutsideBounds(dom, at);
+        pNorm = (clamp(at, cynsdfBoundsMin(dom), cynsdfBoundsMax(dom)) - cynsdfDomainOrigin(dom)) * dom.invDomainScale;
+        step += 1u;
+        phase = 0u;
     }
 
     if (res.penetrated != 0u) {
-        float len = length(grad);
-        float3 n = (len > 1e-12) ? (grad / len) : float3(0.0, 1.0, 0.0);
         res.normalX = n.x;
         res.normalY = n.y;
         res.normalZ = n.z;
 
         if (pc.resolveElastic != 0u) {
-            float penDepth = pt.radius - dWorld;
-            float3 newPos = pos + n * (penDepth + kCynsdfContactGap * dom.domainScale);
-            pt.posX = newPos.x;
-            pt.posY = newPos.y;
-            pt.posZ = newPos.z;
+            pt.posX = at.x;
+            pt.posY = at.y;
+            pt.posZ = at.z;
 
             float3 vel = float3(pt.velX, pt.velY, pt.velZ);
             float vn = dot(vel, n);

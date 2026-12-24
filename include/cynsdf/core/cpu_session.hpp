@@ -100,6 +100,8 @@ public:
     // Batched particle collision detection and optional elastic position/velocity resolution.
     // If particles is mutable and resolveElastic is true, penetrating particles are pushed out
     // along contactNormal to signedDistance == radius and velocity is reflected with restitution/friction.
+    // A particle whose centre is inside the solid is moved, in several steps, until its centre
+    // is out; contactNormal is then the direction of the last one, signedDistance still where it was.
     Status resolveParticleCollisions(std::span<ParticleState> particles,
                                      std::span<CollisionResult> outResults,
                                      bool resolveElastic = true,

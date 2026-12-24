@@ -20,6 +20,10 @@ constexpr float kShadowHit = 5e-5f;      // closer than this, a shadow ray is bl
 constexpr float kShadowMinStep = 2.5e-3f;
 constexpr float kContactGap = 5e-5f;     // left between a particle and the surface
 
+// A particle whose centre is inside the solid is moved until it is out (match cynsdf.slang).
+constexpr uint32_t kContactFreeSteps = 3u; // after them, it never turns back
+constexpr uint32_t kContactMaxSteps = 16u;
+
 // Occlusion is summed in lengths, then brought back to this step: the default aoStepSize.
 constexpr float kAoReferenceStep = 0.06f;
 
@@ -256,27 +260,36 @@ Status CpuSdfSession::resolveParticleCollisions(
     // Pass 2: Evaluate neural SDF on candidate particles
     const uint32_t cCount = static_cast<uint32_t>(candidates.size());
     std::vector<float> inBuf(static_cast<size_t>(cCount) * 3u);
-    std::vector<float> outDistNorm(cCount);
-    cynnl::parallelFor(cCount, [&](uint32_t begin, uint32_t end, uint32_t) {
-        for (uint32_t k = begin; k < end; ++k) {
-            const Vec3 clamped = clampVec(particles[candidates[k]].position, dom.bounds.min, dom.bounds.max);
-            const Vec3 pn = dom.worldToNorm(clamped);
-            inBuf[3u * k + 0u] = std::clamp(pn.x, 0.0f, 1.0f);
-            inBuf[3u * k + 1u] = std::clamp(pn.y, 0.0f, 1.0f);
-            inBuf[3u * k + 2u] = std::clamp(pn.z, 0.0f, 1.0f);
+    std::vector<float> outDist(cCount);
+    // The distance, in world units, of the first ids.size() particles of outDist.
+    const auto evalDistances = [&](const std::vector<uint32_t>& ids) {
+        const uint32_t count = static_cast<uint32_t>(ids.size());
+        cynnl::parallelFor(count, [&](uint32_t begin, uint32_t end, uint32_t) {
+            for (uint32_t k = begin; k < end; ++k) {
+                const Vec3 clamped = clampVec(particles[ids[k]].position, dom.bounds.min, dom.bounds.max);
+                const Vec3 pn = dom.worldToNorm(clamped);
+                inBuf[3u * k + 0u] = std::clamp(pn.x, 0.0f, 1.0f);
+                inBuf[3u * k + 1u] = std::clamp(pn.y, 0.0f, 1.0f);
+                inBuf[3u * k + 2u] = std::clamp(pn.z, 0.0f, 1.0f);
+            }
+        });
+        asset_.network.infer(std::span<const float>(inBuf.data(), static_cast<size_t>(count) * 3u),
+                             std::span<float>(outDist.data(), count), count, /*useEmaWeights=*/true, mode, 0u);
+        for (uint32_t k = 0; k < count; ++k) {
+            const float dBox = dom.bounds.distanceOutside(particles[ids[k]].position);
+            const float dClamped = outDist[k] * dom.scale;
+            outDist[k] = (dBox > 0.0f) ? std::sqrt(dBox * dBox + std::max(dClamped, 0.0f) * std::max(dClamped, 0.0f))
+                                       : dClamped;
         }
-    });
-    asset_.network.infer(inBuf, outDistNorm, cCount, /*useEmaWeights=*/true, mode, 0u);
+    };
+    evalDistances(candidates);
 
     // Collect penetrating particles for 4-point tetrahedral normal evaluation
     std::vector<uint32_t> penetrating;
     penetrating.reserve(cCount);
     for (uint32_t k = 0; k < cCount; ++k) {
         const uint32_t idx = candidates[k];
-        const float dBox = dom.bounds.distanceOutside(particles[idx].position);
-        const float dClamped = outDistNorm[k] * dom.scale;
-        const float dWorld = (dBox > 0.0f) ? std::sqrt(dBox * dBox + std::max(dClamped, 0.0f) * std::max(dClamped, 0.0f))
-                                           : dClamped;
+        const float dWorld = outDist[k];
         outResults[idx].signedDistance = dWorld;
         outResults[idx].contactNormal = {0.0f, 1.0f, 0.0f};
         outResults[idx].penetrated = (dWorld < particles[idx].radius) ? 1u : 0u;
@@ -286,58 +299,95 @@ Status CpuSdfSession::resolveParticleCollisions(
     }
 
     if (!penetrating.empty()) {
-        const uint32_t pCount = static_cast<uint32_t>(penetrating.size());
         const float h = asset_.meta.eikonalStepNorm;
         const float lo = std::clamp(h, 1e-6f, 0.49f);
         const float hi = 1.0f - lo;
-        std::vector<float> tetraIn(static_cast<size_t>(pCount) * 4u * 3u);
-        std::vector<float> tetraOut(static_cast<size_t>(pCount) * 4u);
+        std::vector<float> tetraIn(penetrating.size() * 4u * 3u);
+        std::vector<float> tetraOut(penetrating.size() * 4u);
 
-        cynnl::parallelFor(pCount, [&](uint32_t begin, uint32_t end, uint32_t) {
-            for (uint32_t k = begin; k < end; ++k) {
-                const Vec3 clamped = clampVec(particles[penetrating[k]].position, dom.bounds.min, dom.bounds.max);
-                const Vec3 pn = dom.worldToNorm(clamped);
-                const float cx = std::clamp(pn.x, lo, hi);
-                const float cy = std::clamp(pn.y, lo, hi);
-                const float cz = std::clamp(pn.z, lo, hi);
-                for (uint32_t m = 0; m < 4u; ++m) {
-                    const size_t base = (static_cast<size_t>(k) * 4u + m) * 3u;
-                    tetraIn[base + 0u] = cx + h * kTetraOffsets[m].x;
-                    tetraIn[base + 1u] = cy + h * kTetraOffsets[m].y;
-                    tetraIn[base + 2u] = cz + h * kTetraOffsets[m].z;
-                }
-            }
-        });
+        // Every penetrating particle is moved once; then those whose centre was inside the
+        // solid go on until it is out.
+        std::vector<uint32_t> active = penetrating;
+        std::vector<float> depth(active.size());
+        for (size_t k = 0; k < active.size(); ++k) {
+            depth[k] = outResults[active[k]].signedDistance;
+        }
 
-        asset_.network.infer(tetraIn, tetraOut, pCount * 4u, /*useEmaWeights=*/true, mode, 0u);
-
-        cynnl::parallelFor(pCount, [&](uint32_t begin, uint32_t end, uint32_t) {
-            for (uint32_t k = begin; k < end; ++k) {
-                const uint32_t idx = penetrating[k];
-                const size_t base = static_cast<size_t>(k) * 4u;
-                const Vec3 n = normalize(Vec3{
-                     tetraOut[base + 0u] - tetraOut[base + 1u] - tetraOut[base + 2u] + tetraOut[base + 3u],
-                    -tetraOut[base + 0u] - tetraOut[base + 1u] + tetraOut[base + 2u] + tetraOut[base + 3u],
-                    -tetraOut[base + 0u] + tetraOut[base + 1u] - tetraOut[base + 2u] + tetraOut[base + 3u]
-                });
-                outResults[idx].contactNormal = n;
-
-                if (resolveElastic) {
-                    ParticleState& pt = particles[idx];
-                    const float penDepth = pt.radius - outResults[idx].signedDistance;
-                    if (penDepth > 0.0f) {
-                        pt.position = pt.position + n * (penDepth + kContactGap * dom.scale);
-                        const float vn = dot(pt.velocity, n);
-                        if (vn < 0.0f) {
-                            const Vec3 vNormal = n * vn;
-                            const Vec3 vTangent = pt.velocity - vNormal;
-                            pt.velocity = vTangent * (1.0f - std::clamp(pt.friction, 0.0f, 1.0f)) -
-                                          vNormal * std::clamp(pt.restitution, 0.0f, 1.0f);
-                        }
+        for (uint32_t step = 0u; step < kContactMaxSteps && !active.empty(); ++step) {
+            const uint32_t count = static_cast<uint32_t>(active.size());
+            cynnl::parallelFor(count, [&](uint32_t begin, uint32_t end, uint32_t) {
+                for (uint32_t k = begin; k < end; ++k) {
+                    const Vec3 clamped = clampVec(particles[active[k]].position, dom.bounds.min, dom.bounds.max);
+                    const Vec3 pn = dom.worldToNorm(clamped);
+                    const float cx = std::clamp(pn.x, lo, hi);
+                    const float cy = std::clamp(pn.y, lo, hi);
+                    const float cz = std::clamp(pn.z, lo, hi);
+                    for (uint32_t m = 0; m < 4u; ++m) {
+                        const size_t base = (static_cast<size_t>(k) * 4u + m) * 3u;
+                        tetraIn[base + 0u] = cx + h * kTetraOffsets[m].x;
+                        tetraIn[base + 1u] = cy + h * kTetraOffsets[m].y;
+                        tetraIn[base + 2u] = cz + h * kTetraOffsets[m].z;
                     }
                 }
+            });
+
+            asset_.network.infer(std::span<const float>(tetraIn.data(), static_cast<size_t>(count) * 12u),
+                                 std::span<float>(tetraOut.data(), static_cast<size_t>(count) * 4u), count * 4u,
+                                 /*useEmaWeights=*/true, mode, 0u);
+
+            cynnl::parallelFor(count, [&](uint32_t begin, uint32_t end, uint32_t) {
+                for (uint32_t k = begin; k < end; ++k) {
+                    const uint32_t idx = active[k];
+                    const size_t base = static_cast<size_t>(k) * 4u;
+                    const Vec3 n = normalize(Vec3{
+                         tetraOut[base + 0u] - tetraOut[base + 1u] - tetraOut[base + 2u] + tetraOut[base + 3u],
+                        -tetraOut[base + 0u] - tetraOut[base + 1u] + tetraOut[base + 2u] + tetraOut[base + 3u],
+                        -tetraOut[base + 0u] + tetraOut[base + 1u] - tetraOut[base + 2u] + tetraOut[base + 3u]
+                    });
+                    if (step < kContactFreeSteps || dot(n, outResults[idx].contactNormal) >= 0.0f) {
+                        outResults[idx].contactNormal = n;
+                    }
+                    if (resolveElastic) {
+                        ParticleState& pt = particles[idx];
+                        pt.position = pt.position +
+                                      outResults[idx].contactNormal * ((pt.radius - depth[k]) + kContactGap * dom.scale);
+                    }
+                }
+            });
+            if (!resolveElastic) {
+                break;
             }
-        });
+
+            std::erase_if(active, [&](uint32_t idx) { return outResults[idx].signedDistance >= 0.0f; });
+            if (active.empty()) {
+                break;
+            }
+            evalDistances(active);
+            uint32_t inside = 0u;
+            for (uint32_t k = 0; k < static_cast<uint32_t>(active.size()); ++k) {
+                if (outDist[k] < 0.0f) {
+                    active[inside] = active[k];
+                    depth[inside++] = outDist[k];
+                }
+            }
+            active.resize(inside);
+        }
+
+        if (resolveElastic) {
+            cynnl::parallelFor(static_cast<uint32_t>(penetrating.size()), [&](uint32_t begin, uint32_t end, uint32_t) {
+                for (uint32_t k = begin; k < end; ++k) {
+                    ParticleState& pt = particles[penetrating[k]];
+                    const Vec3 n = outResults[penetrating[k]].contactNormal;
+                    const float vn = dot(pt.velocity, n);
+                    if (vn < 0.0f) {
+                        const Vec3 vNormal = n * vn;
+                        const Vec3 vTangent = pt.velocity - vNormal;
+                        pt.velocity = vTangent * (1.0f - std::clamp(pt.friction, 0.0f, 1.0f)) -
+                                      vNormal * std::clamp(pt.restitution, 0.0f, 1.0f);
+                    }
+                }
+            });
+        }
     }
 
     return Status::success();

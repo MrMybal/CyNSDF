@@ -44,7 +44,10 @@ TEST_CASE("GPU 100k particle collisions (direct & indirect) yield zero residual 
 
     constexpr uint32_t kCount = 100000u;
     std::vector<cynsdf::vk::GpuParticle> particles(kCount);
-    cynnl::Rng rng(7777ull);
+    // Several draws. One could pass by luck: a particle deep in the solid went from side to side.
+    for (uint64_t draw = 0u; draw < 4u; ++draw) {
+    CAPTURE(draw);
+    cynnl::Rng rng(7777ull + draw);
     const auto& dom = assetRes.value().meta.domain;
     // Scatter 100k particles in an expanded 2.5x volume so both near-surface collisions and coarse early-outs occur
     const cynsdf::Vec3 center = dom.bounds.center();
@@ -124,6 +127,104 @@ TEST_CASE("GPU 100k particle collisions (direct & indirect) yield zero residual 
     std::printf("  [100k Particle Collisions] residualPen(>0.005)=%u / %u (worstPen=%.5f)\n",
                 residualDeep, kCount, worstPenetration);
     CHECK(residualDeep == 0u);
+    }
+}
+
+// The case that failed at random. Particles all over the solid's box, so that thousands start
+// deep inside: one pass brings every centre out, on the GPU and on the processor.
+TEST_CASE("A particle deep inside a solid leaves it in one pass, on the GPU and the CPU") {
+    cynnl::vk::HeadlessHostOptions hopts{};
+    auto hostRes = cynnl::vk::HeadlessHost::create(hopts);
+    REQUIRE(hostRes.ok());
+    auto& host = *hostRes.value();
+    const auto& ctx = host.ctx();
+
+    cynsdf::BakeOptions bopts{};
+    bopts.preset = cynsdf::SdfPreset::Balanced;
+    bopts.totalSteps = 800u;
+    bopts.sdfBatchSize = 4096u;
+    bopts.eikonalBatchSize = 1024u;
+    bopts.samplePoolSize = 65536u;
+    bopts.evalSampleCount = 256u;
+    auto assetRes = cynsdf::vk::bakeSdfGpu(
+        ctx, host.queue(), host.commandPool(),
+        [](cynsdf::Vec3 p) { return cynsdf::evalAnalyticSdf(cynsdf::AnalyticSceneType::PiercedBoxArch, p); },
+        cynsdf::analyticSceneBounds(cynsdf::AnalyticSceneType::PiercedBoxArch), bopts);
+    REQUIRE(assetRes.ok());
+    auto gpuRes = cynsdf::vk::VkSdfSession::create(ctx, host.queue(), host.commandPool(), assetRes.value());
+    REQUIRE(gpuRes.ok());
+    const cynsdf::Aabb box = assetRes.value().meta.domain.bounds;
+    auto cpuRes = cynsdf::CpuSdfSession::create(std::move(assetRes.value()));
+    REQUIRE(cpuRes.ok());
+
+    constexpr uint32_t kCount = 50000u;
+    std::vector<cynsdf::ParticleState> start(kCount);
+    std::vector<cynsdf::vk::GpuParticle> gpuStart(kCount);
+    cynnl::Rng rng(41ull);
+    for (uint32_t i = 0; i < kCount; ++i) {
+        start[i].position.x = rng.nextUniform(box.min.x, box.max.x);
+        start[i].position.y = rng.nextUniform(box.min.y, box.max.y);
+        start[i].position.z = rng.nextUniform(box.min.z, box.max.z);
+        start[i].radius = 0.03f;
+        start[i].velocity = {0.0f, -1.0f, 0.0f};
+        gpuStart[i] = cynsdf::vk::toGpuParticle(start[i]);
+    }
+
+    // The processor: one pass, then where the centres are.
+    std::vector<cynsdf::ParticleState> moved = start;
+    std::vector<cynsdf::CollisionResult> first(kCount), after(kCount);
+    REQUIRE(cpuRes.value().resolveParticleCollisions(moved, first).ok());
+    std::vector<cynsdf::ParticleState> still = moved;
+    REQUIRE(cpuRes.value().resolveParticleCollisions(still, after, false, false).ok());
+
+    // The same on the GPU.
+    auto makeBuffer = [&](size_t bytes) {
+        return cynnl::vk::GpuBuffer::create(ctx, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    };
+    auto pBuf = makeBuffer(kCount * sizeof(cynsdf::vk::GpuParticle));
+    auto rBuf = makeBuffer(kCount * sizeof(cynsdf::vk::GpuCollisionResult));
+    REQUIRE(pBuf.ok());
+    REQUIRE(rBuf.ok());
+    REQUIRE(pBuf.value().uploadHost(gpuStart.data(), kCount * sizeof(cynsdf::vk::GpuParticle)).ok());
+    const auto pass = [&](bool resolve) {
+        cynsdf::Status status = cynsdf::Status::success();
+        REQUIRE(host.submitAndWait([&](VkCommandBuffer cmd) {
+            cynsdf::vk::CollisionDispatchOptions options{};
+            options.resolveElastic = resolve;
+            options.useCoarseEarlyOut = resolve;
+            status = gpuRes.value().recordResolveParticleCollisions(cmd, pBuf.value().slice(), rBuf.value().slice(), kCount, options);
+            ctx.barrierToHost(cmd);
+        }).ok());
+        REQUIRE(status.ok());
+    };
+    pass(true);
+    std::vector<cynsdf::vk::GpuParticle> gpuMoved(kCount);
+    REQUIRE(pBuf.value().downloadHost(gpuMoved.data(), kCount * sizeof(cynsdf::vk::GpuParticle)).ok());
+    pass(false);
+    std::vector<cynsdf::vk::GpuCollisionResult> gpuAfter(kCount);
+    REQUIRE(rBuf.value().downloadHost(gpuAfter.data(), kCount * sizeof(cynsdf::vk::GpuCollisionResult)).ok());
+
+    uint32_t deep = 0u, cpuInside = 0u, gpuInside = 0u, contacts = 0u, apart = 0u;
+    for (uint32_t i = 0; i < kCount; ++i) {
+        const float d = first[i].signedDistance;
+        if (d < 0.0f) {
+            ++deep;
+            cpuInside += after[i].signedDistance < 0.0f ? 1u : 0u;
+            gpuInside += gpuAfter[i].signedDistance < 0.0f ? 1u : 0u;
+        } else if (first[i].penetrated != 0u) { // an ordinary contact: moved once, the same on both
+            ++contacts;
+            const cynsdf::Vec3 there{gpuMoved[i].posX, gpuMoved[i].posY, gpuMoved[i].posZ};
+            apart += cynsdf::length(there - moved[i].position) > 0.005f ? 1u : 0u;
+        }
+    }
+    std::printf("  [Deep particles] %u start inside; still inside after one pass: CPU %u, GPU %u; %u contacts, %u apart\n",
+                       deep, cpuInside, gpuInside, contacts, apart);
+    CHECK(deep > 5000u);
+    CHECK(cpuInside == 0u);
+    CHECK(gpuInside == 0u);
+    CHECK(contacts > 500u);
+    CHECK(apart * 100u <= contacts); // the normal may differ where two faces meet
 }
 
 TEST_CASE("GPU Soft Shadows + AO match exact analytic reference and GPU CSG matches CPU") {

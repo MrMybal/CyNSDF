@@ -669,6 +669,11 @@ public static const float kCynsdfShadowHit = 5e-5;     // closer than this, a sh
 public static const float kCynsdfShadowMinStep = 2.5e-3;
 public static const float kCynsdfContactGap = 5e-5;    // left between a particle and the surface
 
+// A particle whose centre is inside the solid is moved until it is out, not once. Halfway
+// between two faces the normal flips from side to side: after the free steps it never turns back.
+public static const uint kCynsdfContactFreeSteps = 3u;
+public static const uint kCynsdfContactMaxSteps = 16u;
+
 // Factor of the occlusion summed over the samples, in lengths: 1 for the default aoStepSize.
 public float cynsdfAoScale(CynsdfShadowAoParams params) {
     return (params.aoStepSize > 0.0) ? 0.06 / params.aoStepSize : 0.0;
